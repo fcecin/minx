@@ -6,6 +6,7 @@
 #include <boost/endian/conversion.hpp>
 #include <randomx.h>
 
+#include <array>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -40,8 +41,11 @@ bool MinxProxyClient::connect(const tcp::endpoint& proxyEp) {
   socket_.connect(proxyEp, ec);
   if (ec) {
     LOGDEBUG << "connect failed" << SVAR(ec);
+    socket_.close(ec);
     return false;
   }
+  boost::system::error_code ndec;
+  socket_.set_option(tcp::no_delay(true), ndec);
 
   connected_ = true;
   workGuard_ = std::make_unique<
@@ -221,13 +225,12 @@ void MinxProxyClient::sendRaw(const std::vector<uint8_t>& data) {
   header[0] = static_cast<uint8_t>((data.size() >> 8) & 0xFF);
   header[1] = static_cast<uint8_t>(data.size() & 0xFF);
 
+  const std::array<asio::const_buffer, 2> bufs{
+    asio::buffer(header, 2),
+    asio::buffer(data),
+  };
   boost::system::error_code ec;
-  asio::write(socket_, asio::buffer(header, 2), ec);
-  if (ec) {
-    disconnect();
-    return;
-  }
-  asio::write(socket_, asio::buffer(data), ec);
+  asio::write(socket_, bufs, ec);
   if (ec) {
     disconnect();
     return;

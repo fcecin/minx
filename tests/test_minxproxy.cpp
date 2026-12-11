@@ -1874,4 +1874,58 @@ BOOST_AUTO_TEST_CASE(TestProxyVerifyProveWorkRebuildsEngineOnKeyChange) {
   proxy.stop();
 }
 
+// Regression: MinxProxyClient must reconnect cleanly after disconnect() is
+// called from inside a listener callback on the IO thread, and send frames
+// cleanly via gathered write + TCP_NODELAY.
+BOOST_AUTO_TEST_CASE(TestProxyClientReconnectAfterCallbackDisconnect) {
+  TestNode serverNode("Server", "127.0.0.1", 0, testServerConfig());
+  registerNode(serverNode);
+  serverNode.startNetwork(1);
+  serverNode.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                      const minx::MinxGetInfo& msg) {
+    serverNode.minx->sendInfo(addr, {0,
+                                     serverNode.minx->generatePassword(),
+                                     msg.gpassword,
+                                     1,
+                                     serverNode.key,
+                                     {}});
+  };
+
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 2;
+  minx::MinxProxy proxy(
+    tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0),
+    asio::ip::udp::endpoint(asio::ip::make_address("127.0.0.1"),
+                            serverNode.boundPort()),
+    proxyCfg);
+  waitForProxy([&]() { return proxy.hasCachedInfo(); }, 10);
+
+  const auto proxyEp =
+    tcp::endpoint(asio::ip::make_address("127.0.0.1"), proxy.port());
+  MinxMockListener listener;
+  minx::MinxProxyClient client(&listener, /*useDataset=*/false);
+
+  std::atomic<bool> disconnectOnFirstInfo{true};
+  listener.onInfo = [&](const minx::SockAddr&, const minx::MinxInfo&) {
+    if (disconnectOnFirstInfo.exchange(false)) {
+      client.disconnect();
+    }
+  };
+
+  BOOST_REQUIRE(client.connect(proxyEp));
+  client.sendGetInfo({}, {0, 1001, {}});
+  waitForProxy([&]() { return listener.stats.info == 1 && !client.isConnected(); },
+               5);
+
+  // Reconnect from app thread after IO-thread callback called disconnect().
+  BOOST_REQUIRE(client.connect(proxyEp));
+  client.sendGetInfo({}, {0, 1002, {}});
+  waitForProxy([&]() { return listener.stats.info == 2; }, 5);
+  BOOST_TEST(client.isConnected());
+
+  client.disconnect();
+  proxy.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
