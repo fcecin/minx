@@ -172,8 +172,9 @@ public:
    *
    * NOTE: Unlike the `incoming*` callbacks (which run only on `taskIO`),
    * `isConnected()` is also called on the `netIO` strand for fast-path
-   * banned-IP early drop. Implementations MUST be thread-safe whenever
-   * `netIO` and `taskIO` run on separate threads.
+   * banned-IP early drop and from `verifyPoWs()` worker threads.
+   * Implementations MUST be thread-safe whenever `netIO`, `taskIO`, or
+   * `verifyPoWs()` run on separate threads.
    *
    * @param addr Remote UDP socket sender address.
    * @return `true` if `addr` is trusted, `false` otherwise.

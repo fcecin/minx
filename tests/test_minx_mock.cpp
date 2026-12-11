@@ -992,4 +992,70 @@ BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
                << elapsedMs << "ms");
 }
 
+// Regression (Scan #2 L3): verifyPoWs() must honor isConnected() and
+// trustLoopback when checking ipFilter_, matching onReceivePacket()'s contract
+// so a /24 or /56 prefix ban does not silently discard queued PoW from an
+// already-connected peer (while still dropping disconnected banned senders).
+BOOST_AUTO_TEST_CASE(TestVerifyPoWsHonorsIsConnectedOnBannedPrefix) {
+  minx::MinxConfig cfg;
+  cfg.trustLoopback = false; // allow banning 127.0.0.1 in ipFilter_
+
+  TestNode serverNode("Server", "127.0.0.1", 9260, cfg);
+  registerNode(serverNode);
+  serverNode.startFull(/*fullMode=*/false, /*difficulty=*/1);
+  serverNode.minx->updatePoWSpendCache();
+
+  TestNode clientNode("Client", "127.0.0.1", 9261);
+  registerNode(clientNode);
+  clientNode.startNetwork(/*difficulty=*/1);
+
+  std::atomic<bool> connected{true};
+  serverNode.listener.onIsConnected = [&](const minx::SockAddr&) {
+    return connected.load(std::memory_order_acquire);
+  };
+
+  // Ban the loopback prefix (simulating another host in the same /24).
+  serverNode.minx->banAddress(clientNode.addr.address());
+
+  auto sendMinedPoW = [&](uint64_t ticket) {
+    serverNode.minx->allocatePassword(ticket);
+    minx::Hash hdata{};
+    std::memcpy(hdata.data(), &ticket, sizeof(ticket));
+    auto res = serverNode.minx->proveWork(clientNode.key, hdata, serverNode.key,
+                                          /*difficulty=*/1);
+    BOOST_REQUIRE(res.has_value());
+    minx::MinxProveWork msg{0,        0,          ticket,        res->ckey,
+                            res->hdata, res->time, res->nonce, res->solution,
+                            {}};
+    clientNode.minx->sendProveWork(serverNode.addr, msg);
+  };
+
+  auto pollNetworkUntilQueued = [&]() {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (serverNode.minx->getVerifyPoWQueueSize() < 1 &&
+           std::chrono::steady_clock::now() < deadline) {
+      clientNode.poll();
+      serverNode.poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+
+  // 1) Connected peer on a banned prefix: packet enters work queue AND
+  // verifyPoWs() must verify and deliver it.
+  sendMinedPoW(101);
+  pollNetworkUntilQueued();
+  BOOST_REQUIRE_EQUAL(serverNode.minx->getVerifyPoWQueueSize(), 1u);
+  BOOST_TEST(serverNode.minx->verifyPoWs() == 1);
+  BOOST_TEST(serverNode.listener.stats.proveWork == 1);
+
+  // 2) Same peer loses connected status while work is queued: verifyPoWs()
+  // must drop the queued item because the prefix is banned.
+  sendMinedPoW(102);
+  pollNetworkUntilQueued();
+  BOOST_REQUIRE_EQUAL(serverNode.minx->getVerifyPoWQueueSize(), 1u);
+  connected.store(false, std::memory_order_release);
+  BOOST_TEST(serverNode.minx->verifyPoWs() == 1);
+  BOOST_TEST(serverNode.listener.stats.proveWork == 1); // unchanged (dropped)
+}
+
 BOOST_AUTO_TEST_SUITE_END()

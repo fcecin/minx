@@ -610,7 +610,9 @@ int Minx::verifyPoWs(const size_t limit) {
       workChecking_.erase(solHash);
     }};
 
-    if (ipFilter_.checkIP(work_sockaddr.address())) {
+    if (!listener_->isConnected(work_sockaddr) &&
+        (!config_.trustLoopback || !isLoopback(work_sockaddr.address())) &&
+        ipFilter_.checkIP(work_sockaddr.address())) {
       LOGTRACE << "verifyPoWs() dropped work from IP filtered address"
                << VAR(work_sockaddr);
       continue;
