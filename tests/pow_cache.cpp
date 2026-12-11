@@ -163,4 +163,29 @@ BOOST_AUTO_TEST_CASE(TestFullHistoryReplayAfterCrash) {
   BOOST_TEST(rejectedCount == 45, "Should have discarded the 9 older buckets");
 }
 
+// Regression: processPoW must release spendMutex_ before invoking
+// listener_->incomingProveWork() so calling queryPoW() from the callback does
+// not self-deadlock.
+BOOST_AUTO_TEST_CASE(TestProcessPoWCallbackCanQuerySpendCache) {
+  struct ReentrantListener : public minx::MinxListener {
+    minx::Minx* m = nullptr;
+    int queryResult = -1;
+    void incomingProveWork(const minx::SockAddr&,
+                           const minx::MinxProveWork& msg,
+                           const int) override {
+      queryResult = m->queryPoW(msg.time, msg.solution, 10000);
+    }
+  };
+
+  ReentrantListener rl;
+  minx::Minx m(&rl, minx::MinxConfig{.spendSlotSize = SLOT_SIZE});
+  rl.m = &m;
+  m.updatePoWSpendCache(10000);
+
+  minx::MinxProveWork msg{0, 0, 0, {}, {}, 10000, 1, makeHash(777), {}};
+  BOOST_TEST(m.processPoW(minx::SockAddr{}, msg, 1, /*isWorkHashValid=*/true) ==
+             0u);
+  BOOST_TEST(rl.queryResult == minx::MINX_SOLUTION_SPENT);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

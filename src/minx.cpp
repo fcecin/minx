@@ -497,25 +497,27 @@ void Minx::calculatePoW(randomx_vm* rxvmPtr, const MinxProveWork& msg,
 uint64_t Minx::processPoW(const SockAddr& addr, const MinxProveWork& msg,
                           const int difficulty, bool isWorkHashValid) {
   if (isWorkHashValid) {
-    std::lock_guard lock(spendMutex_);
-    if (msg.time < spendBaseTime_) {
-      // If bucket was dropped because it got old while we verified the hash,
-      // then it's not obviously safe that we can accept the hash under
-      // multithreaded hash verification, unfortunately.
-      return MINX_ERROR_UNTIMELY_POW;
-    }
-    size_t slot_index = (msg.time - spendBaseTime_) / config_.spendSlotSize;
-    if (slot_index >= spend_.size()) {
-      // Shouldn't happen, since buckets should only be deleted by moving
-      // spendBaseTime_. But guard against that anyway.
-      return MINX_ERROR_UNEXPECTED;
-    }
-    auto [it, inserted] = spend_[slot_index].insert(msg.solution);
-    if (!inserted) {
-      // Since we want to support parallel PoW verification, we need to
-      // protect against user submitting the same valid PoW multiple times
-      // and multiple threads racing to verify the PoW copies.
-      return MINX_ERROR_DOUBLE_SPEND;
+    {
+      std::lock_guard lock(spendMutex_);
+      if (msg.time < spendBaseTime_) {
+        // If bucket was dropped because it got old while we verified the hash,
+        // then it's not obviously safe that we can accept the hash under
+        // multithreaded hash verification, unfortunately.
+        return MINX_ERROR_UNTIMELY_POW;
+      }
+      size_t slot_index = (msg.time - spendBaseTime_) / config_.spendSlotSize;
+      if (slot_index >= spend_.size()) {
+        // Shouldn't happen, since buckets should only be deleted by moving
+        // spendBaseTime_. But guard against that anyway.
+        return MINX_ERROR_UNEXPECTED;
+      }
+      auto [it, inserted] = spend_[slot_index].insert(msg.solution);
+      if (!inserted) {
+        // Since we want to support parallel PoW verification, we need to
+        // protect against user submitting the same valid PoW multiple times
+        // and multiple threads racing to verify the PoW copies.
+        return MINX_ERROR_DOUBLE_SPEND;
+      }
     }
     listener_->incomingProveWork(addr, msg, difficulty);
   } else {
