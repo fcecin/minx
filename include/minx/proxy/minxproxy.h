@@ -134,6 +134,13 @@ public:
 
 protected:
   // Return true to forward, false to drop and close the connection.
+  //
+  // WARNING (subclassing): MinxProxy starts its IO thread in its base
+  // constructor and joins it in ~MinxProxy(). Because these hooks are
+  // dispatched from that thread, any subclass overriding them MUST call stop()
+  // at the start of its own destructor (before derived members are destroyed)
+  // and must not assume derived members are already constructed if traffic
+  // arrives during construction.
   virtual bool filterMessage(const TcpSessionPtr& /*session*/,
                              const MinxMessage& /*msg*/) {
     return true;
