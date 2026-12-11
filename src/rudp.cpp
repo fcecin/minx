@@ -2125,12 +2125,19 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
   const auto [pktIsNew, pktOutOfOrderOrGap] =
     cs->rxAck.record(pkt_num, currentTimeUs_);
 
+  // Clamp peer's solid_ack to the highest message id actually transmitted so
+  // a forged future solid_ack cannot drop unsent data or skip future pushes.
+  const uint32_t maxSentSeq =
+    (cs->nextUnsentSeq > 1) ? (cs->nextUnsentSeq - 1) : 0;
+  const uint32_t effectiveSolidAck = std::min(solid_ack, maxSentSeq);
+
   // ---- 1) Update peer flow-control limits (monotonic MAX) ----
   if (peer_max_data > cs->peerMaxDataBytes) {
     cs->peerMaxDataBytes = peer_max_data;
   }
   const uint64_t peerMsgLimit =
-    static_cast<uint64_t>(solid_ack) + static_cast<uint64_t>(peer_rwnd_msgs);
+    static_cast<uint64_t>(effectiveSolidAck) +
+    static_cast<uint64_t>(peer_rwnd_msgs);
   const uint32_t peerMsgClamped = static_cast<uint32_t>(
     std::min<uint64_t>(peerMsgLimit, std::numeric_limits<uint32_t>::max()));
   if (peerMsgClamped > cs->peerMaxMsgId) {
@@ -2145,7 +2152,9 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     (cs->sendBuf.lower_bound(cs->nextUnsentSeq) != cs->sendBuf.end());
   const bool appLimited = (priorInFlight < cs->cwnd / 2) && !hasQueuedData;
 
-  if (hasAck && ackRangeCount > 0 && !cs->sentPackets.empty()) {
+  const bool ackValid =
+    hasAck && ackRangeCount > 0 && ackLargest < cs->nextPktNum;
+  if (ackValid && !cs->sentPackets.empty()) {
     bool largestNewlyAcked = false;
     bool largestAckEliciting = false;
     uint64_t largestSentTimeUs = 0;
@@ -2290,9 +2299,9 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
   }
 
   // Cumulative solid_ack backstop (handles messages whose original packet fell
-  // outside the 16-range wire ACK window).
+  // outside the wire ACK window).
   for (auto it = cs->sendBuf.begin(); it != cs->sendBuf.end();) {
-    if (it->first <= solid_ack) {
+    if (it->first <= effectiveSolidAck) {
       cs->sendBufBytes = (cs->sendBufBytes >= it->second.payload.size())
                            ? (cs->sendBufBytes - it->second.payload.size())
                            : 0;
@@ -2302,9 +2311,6 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     } else {
       break;
     }
-  }
-  if (cs->nextUnsentSeq <= solid_ack) {
-    cs->nextUnsentSeq = solid_ack + 1;
   }
 
   updateZwpTimer(*cs);

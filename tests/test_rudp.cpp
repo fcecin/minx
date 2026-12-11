@@ -5235,4 +5235,83 @@ BOOST_AUTO_TEST_CASE(TestRudpZeroBucketParamsRejectedAndExhaustedPtoDeadlineClam
   }
 }
 
+// Regression (M3):
+// 1) A forged ackLargest >= nextPktNum (e.g. 0xFFFFFFFF) must be ignored rather
+//    than poisoning largestAckedPkt and triggering permanent loss recovery.
+// 2) A forged future solid_ack must be clamped to max transmitted seq so
+//    unsent and subsequently pushed messages are never skipped.
+BOOST_AUTO_TEST_CASE(TestRudpForgedAckLargestAndFutureSolidAckAreClamped) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0xAAA0;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAAA1;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41000), bA = makeAddr(41001);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 33) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 33));
+  BOOST_REQUIRE(bob.isEstablished(aA, 33));
+
+  const uint64_t tok = alice.sessionToken(bA, 33);
+
+  // Alice sends one message (msg_id 1) and leaves it in flight.
+  BOOST_REQUIRE(alice.push(bA, 33, B("msg1"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+
+  // Inject a forged packet with ackLargest = 0xFFFFFFFF and solid_ack = 50000.
+  Bytes forged;
+  forged.resize(forged.max_size());
+  minx::Buffer buf(forged);
+  buf.put<uint64_t>(Rudp::KEY_V1_CHANNEL);
+  buf.put<uint32_t>(33);
+  buf.put<uint64_t>(tok);
+  buf.put<uint32_t>(99);        // pktNum
+  buf.put<uint8_t>(0x01u);      // FLAG_HAS_ACK
+  buf.put<uint64_t>(262144);    // max_data
+  buf.put<uint16_t>(256);       // rwnd_msgs
+  buf.put<uint32_t>(50'000);    // forged future solid_ack!
+  buf.put<uint8_t>(0);          // reliable_count
+  buf.put<uint32_t>(0xFFFFFFFFu); // forged ackLargest!
+  buf.put<uint16_t>(0);         // delay_units
+  buf.put<uint8_t>(1);          // ackRangeCount
+  buf.put<uint16_t>(0);         // firstLen
+  forged.resize(buf.getSize());
+  const uint32_t crc = ::crc32c_value(
+    reinterpret_cast<const uint8_t*>(forged.data()), forged.size());
+  const size_t oldSz = forged.size();
+  forged.resize(oldSz + Rudp::CRC_SIZE);
+  minx::Buffer tail(forged);
+  tail.setWritePos(oldSz);
+  tail.put<uint32_t>(crc);
+  alice.onPacket(bA, Rudp::KEY_V1_CHANNEL, Bytes(forged.begin() + 8, forged.end()),
+                 now += 1'000);
+
+  // Forged ackLargest must NOT have triggered loss recovery!
+  const auto st = alice.transportStatsFor(bA, 33);
+  BOOST_REQUIRE(st.has_value());
+  BOOST_CHECK_EQUAL(st->packetsLost, 0u);
+
+  // Deliver msg1 to bob, then push msg2 on alice: forged solid_ack=50000 must
+  // NOT have jumped nextUnsentSeq past msg2!
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.push(bA, 33, B("msg2"), true));
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 2u);
+  BOOST_TEST(bobL.received[0].data == B("msg1"));
+  BOOST_TEST(bobL.received[1].data == B("msg2"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
