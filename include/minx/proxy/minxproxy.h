@@ -147,6 +147,8 @@ private:
   void onDisconnect(const TcpSessionPtr& session) override;
 
   bool isConnected(const SockAddr& addr) override;
+  bool delegateProveWork(const SockAddr& addr,
+                         const MinxProveWork& msg) override;
   void incomingInit(const SockAddr& addr, const MinxInit& msg) override;
   void incomingMessage(const SockAddr& addr, const MinxMessage& msg) override;
   void incomingGetInfo(const SockAddr& addr, const MinxGetInfo& msg) override;

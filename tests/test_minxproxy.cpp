@@ -1587,4 +1587,83 @@ BOOST_AUTO_TEST_CASE(TestProxyBindsWildcardUdpForRemoteUpstream) {
   proxyV6.stop();
 }
 
+// Regression (H3):
+// 1) Unsolicited UDP MINX_INFO from another sender (or unmatched spassword from
+//    upstream) must NOT overwrite cachedInfo_ / upstreamSkey_.
+// 2) Upstream MINX_PROVE_WORK replies matching a pending request must be
+//    forwarded to the TCP client (not leaked into an undrained minx_.work_).
+BOOST_AUTO_TEST_CASE(TestProxyRejectsSpoofedInfoAndForwardsUpstreamProveWork) {
+  TestNode serverNode("Server", "127.0.0.1", 0, testServerConfig());
+  registerNode(serverNode);
+  serverNode.startNetwork(1);
+
+  std::atomic<bool> haveProxyAddr{false};
+  minx::SockAddr proxyUdpAddr;
+  serverNode.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                      const minx::MinxGetInfo& msg) {
+    if (!haveProxyAddr.exchange(true)) {
+      proxyUdpAddr = addr;
+    }
+    serverNode.minx->sendInfo(addr, {0, serverNode.minx->generatePassword(),
+                                     msg.gpassword, 1, serverNode.key, {}});
+  };
+  serverNode.listener.onMessage = [&](const minx::SockAddr& addr,
+                                      const minx::MinxMessage& msg) {
+    // Reply to a client's MESSAGE with a MINX_PROVE_WORK from upstream.
+    minx::Hash ckey{}, hdata{}, sol{};
+    ckey[0] = 0x42;
+    sol[0] = 0x99;
+    serverNode.minx->sendProveWork(
+      addr, {0, serverNode.minx->generatePassword(), msg.gpassword, ckey, hdata,
+             12345, 67890, sol, {'o', 'k'}});
+  };
+
+  TestNode attackerNode("Attacker", "127.0.0.1", 0, testServerConfig());
+  registerNode(attackerNode);
+  attackerNode.startNetwork(1);
+
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 2;
+  const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
+  const auto upstreamEp = boost::asio::ip::udp::endpoint(
+    asio::ip::make_address("127.0.0.1"), serverNode.boundPort());
+  minx::MinxProxy proxy(listenEp, upstreamEp, proxyCfg);
+
+  waitForProxy([&]() { return proxy.hasCachedInfo() && haveProxyAddr.load(); }, 10);
+
+  // Send spoofed INFO from a stranger AND unsolicited INFO (unmatched spassword)
+  // from the upstream port. Neither may poison cachedInfo_!
+  attackerNode.minx->sendInfo(
+    proxyUdpAddr, {0, 0x1111, 0x2222, 9, attackerNode.key, {}});
+  serverNode.minx->sendInfo(
+    proxyUdpAddr, {0, 0x3333, 0x4444, 9, attackerNode.key, {}});
+  pollAllWithProxy(20);
+
+  ProxyTestClient client;
+  client.connect(proxy.port());
+  pollAllWithProxy(5);
+
+  client.sendGetInfo(0xABCD);
+  waitForProxy([&]() { return client.hasData(); }, 10);
+  auto infoReply = client.recvMsg();
+  BOOST_REQUIRE(infoReply.size() >= 1 + minx::MinxInfo::SIZE);
+  BOOST_CHECK_EQUAL(infoReply[0], minx::MINX_INFO);
+  minx::Hash gotKey;
+  std::memcpy(gotKey.data(), &infoReply[18], 32);
+  BOOST_CHECK_EQUAL_COLLECTIONS(gotKey.begin(), gotKey.end(),
+                                serverNode.key.begin(), serverNode.key.end());
+
+  // Now send a MESSAGE so upstream replies with MINX_PROVE_WORK; client must
+  // receive the forwarded MINX_PROVE_WORK cleanly.
+  client.sendMessage(0x5555, 0, {0x01, 0x02});
+  waitForProxy([&]() { return client.hasData(); }, 10);
+  auto pwReply = client.recvMsg();
+  BOOST_REQUIRE(pwReply.size() >= 1 + minx::MinxProveWork::SIZE);
+  BOOST_CHECK_EQUAL(pwReply[0], minx::MINX_PROVE_WORK);
+
+  client.close();
+  proxy.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

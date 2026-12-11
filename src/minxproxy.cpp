@@ -337,7 +337,17 @@ void MinxProxy::forwardProveWork(const TcpSessionPtr& session,
                        msg.time, msg.nonce, msg.solution, std::move(msg.data)});
 }
 
-bool MinxProxy::isConnected(const SockAddr& /*addr*/) { return true; }
+bool MinxProxy::isConnected(const SockAddr& addr) {
+  return addr == upstreamAddr_;
+}
+
+bool MinxProxy::delegateProveWork(const SockAddr& addr,
+                                  const MinxProveWork& msg) {
+  if (addr == upstreamAddr_) {
+    incomingProveWork(addr, msg, 0);
+  }
+  return false;
+}
 
 void MinxProxy::incomingInit(const SockAddr& /*addr*/,
                              const MinxInit& /*msg*/) {}
@@ -345,7 +355,14 @@ void MinxProxy::incomingInit(const SockAddr& /*addr*/,
 void MinxProxy::incomingGetInfo(const SockAddr& /*addr*/,
                                 const MinxGetInfo& /*msg*/) {}
 
-void MinxProxy::incomingInfo(const SockAddr& /*addr*/, const MinxInfo& msg) {
+void MinxProxy::incomingInfo(const SockAddr& addr, const MinxInfo& msg) {
+  if (addr != upstreamAddr_)
+    return;
+
+  auto it = pendingResponses_.find(msg.spassword);
+  if (it == pendingResponses_.end())
+    return;
+
   LOGDEBUG << "received INFO from upstream" << VAR(HEXU64(msg.gpassword))
            << VAR(HEXU64(msg.spassword));
 
@@ -359,10 +376,6 @@ void MinxProxy::incomingInfo(const SockAddr& /*addr*/, const MinxInfo& msg) {
   cachedInfo_.insert(cachedInfo_.end(), msg.skey.begin(), msg.skey.end());
   cachedInfo_.push_back(msg.difficulty);
   cachedInfo_.insert(cachedInfo_.end(), msg.data.begin(), msg.data.end());
-
-  auto it = pendingResponses_.find(msg.spassword);
-  if (it == pendingResponses_.end())
-    return;
 
   auto pending = it->second;
   pendingResponses_.erase(it);
@@ -378,8 +391,11 @@ void MinxProxy::incomingInfo(const SockAddr& /*addr*/, const MinxInfo& msg) {
   }
 }
 
-void MinxProxy::incomingMessage(const SockAddr& /*addr*/,
+void MinxProxy::incomingMessage(const SockAddr& addr,
                                 const MinxMessage& msg) {
+  if (addr != upstreamAddr_)
+    return;
+
   LOGTRACE << "received MESSAGE from upstream" << VAR(HEXU64(msg.gpassword))
            << VAR(HEXU64(msg.spassword));
 
@@ -411,9 +427,12 @@ void MinxProxy::incomingMessage(const SockAddr& /*addr*/,
   }
 }
 
-void MinxProxy::incomingProveWork(const SockAddr& /*addr*/,
+void MinxProxy::incomingProveWork(const SockAddr& addr,
                                   const MinxProveWork& msg,
                                   int /*difficulty*/) {
+  if (addr != upstreamAddr_)
+    return;
+
   LOGDEBUG << "received PROVE_WORK from upstream" << VAR(HEXU64(msg.spassword));
 
   auto it = pendingResponses_.find(msg.spassword);
