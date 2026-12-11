@@ -62,9 +62,8 @@ MinxProxy::MinxProxy(const tcp::endpoint& listenEp,
     handshakeChannel(i);
   }
 
-  scheduleSweep();
-
   running_ = true;
+  scheduleSweep();
   thread_ = std::thread([this]() { runIOContext(io_); });
 }
 
@@ -162,6 +161,7 @@ void MinxProxy::tryProcessQueue() {
     auto req = std::move(queue_.front());
     queue_.pop_front();
     dequeued(req.client);
+    queued_.store(queue_.size(), std::memory_order_relaxed);
     if (req.client->isClosed())
       continue;
     parseAndForward(req.client, req.data.data(), req.data.size());
@@ -221,7 +221,7 @@ void MinxProxy::onMessage(const TcpSessionPtr& session, const uint8_t* data,
     queue_.push_back(
       {session, clientGPw, std::vector<uint8_t>(data, data + len)});
     ++queuedPerClient_[session.get()];
-    queued_ = queue_.size();
+    queued_.store(queue_.size(), std::memory_order_relaxed);
     LOGTRACE << "no ready channel, queued" << VAR(queue_.size());
     return;
   }
@@ -233,7 +233,6 @@ void MinxProxy::dequeued(const TcpSessionPtr& client) {
   auto it = queuedPerClient_.find(client.get());
   if (it != queuedPerClient_.end() && --it->second == 0)
     queuedPerClient_.erase(it);
-  queued_ = queue_.size();
 }
 
 void MinxProxy::onDisconnect(const TcpSessionPtr& session) {
@@ -505,9 +504,11 @@ uint64_t MinxProxy::generateProxyGPassword() {
 }
 
 void MinxProxy::scheduleSweep() {
+  if (!running_.load(std::memory_order_relaxed))
+    return;
   sweepTimer_.expires_after(config_.sweepInterval);
   sweepTimer_.async_wait([this](boost::system::error_code ec) {
-    if (ec)
+    if (ec || !running_.load(std::memory_order_relaxed))
       return;
 
     auto now = steady_clock::now();
@@ -531,6 +532,7 @@ void MinxProxy::scheduleSweep() {
                        return true;
                      }),
       queue_.end());
+    queued_.store(queue_.size(), std::memory_order_relaxed);
 
     scheduleSweep();
   });

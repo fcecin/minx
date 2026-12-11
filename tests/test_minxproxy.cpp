@@ -1666,4 +1666,46 @@ BOOST_AUTO_TEST_CASE(TestProxyRejectsSpoofedInfoAndForwardsUpstreamProveWork) {
   proxy.stop();
 }
 
+// Regression (H5 + H8 + M2): sweep must update queuedCount() AFTER erasing
+// disconnected clients' queued requests, and stop() must exit cleanly even
+// when sweepTimer_ is active.
+BOOST_AUTO_TEST_CASE(TestProxySweepClearsQueuedCountForClosedClient) {
+  asio::io_context io;
+  asio::ip::udp::socket silent(
+    io, asio::ip::udp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 1;
+  proxyCfg.sweepInterval = std::chrono::seconds(1);
+  proxyCfg.channelTimeout = std::chrono::seconds(10);
+
+  minx::MinxProxy proxy(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0),
+                        silent.local_endpoint(), proxyCfg);
+
+  ProxyTestClient client;
+  client.connect(proxy.port());
+  for (size_t i = 0; i < 10; ++i) {
+    client.sendMessage(i + 1, 0, std::vector<uint8_t>(8, 0x22));
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (proxy.queuedCount() < 10 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_REQUIRE_EQUAL(proxy.queuedCount(), 10u);
+
+  // Disconnect client and wait for the 1s sweep to drop its queued entries.
+  client.close();
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (proxy.queuedCount() > 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  BOOST_CHECK_EQUAL(proxy.queuedCount(), 0u);
+  BOOST_CHECK_EQUAL(proxy.clientCount(), 0u);
+  BOOST_CHECK_EQUAL(proxy.pendingCount(), 1u); // initial handshake channel
+
+  proxy.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
