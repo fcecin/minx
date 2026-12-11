@@ -1759,4 +1759,119 @@ BOOST_AUTO_TEST_CASE(TestProxyClientOversizedProveWorkAndDuplicatePowEngine) {
   BOOST_CHECK(client.checkPoWEngine(key));
 }
 
+// Regression (Fable #9): MinxProxy::verifyProveWork() must rebuild its cached
+// PoWEngine when upstream rotates its server key in a newer INFO response.
+BOOST_AUTO_TEST_CASE(TestProxyVerifyProveWorkRebuildsEngineOnKeyChange) {
+  minx::Hash key1{};
+  key1[0] = 0x11;
+  minx::Hash key2{};
+  key2[0] = 0x22;
+  std::atomic<bool> useKey2{false};
+  std::atomic<bool> dropNextTicket{false};
+
+  TestNode serverNode("Server", "127.0.0.1", 0, testServerConfig());
+  registerNode(serverNode);
+  serverNode.startNetwork(1);
+  serverNode.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                      const minx::MinxGetInfo& msg) {
+    const auto& skey = useKey2.load(std::memory_order_acquire) ? key2 : key1;
+    uint64_t gpw = serverNode.minx->generatePassword();
+    serverNode.minx->sendInfo(addr, {0, gpw, msg.gpassword, 1, skey, {}});
+  };
+  serverNode.listener.onMessage = [&](const minx::SockAddr& addr,
+                                      const minx::MinxMessage& msg) {
+    // Replying with gpassword=0 forces the proxy channel to re-handshake via
+    // GET_INFO and pick up the rotated upstream key immediately.
+    uint64_t nextGpw = dropNextTicket.load(std::memory_order_acquire)
+                         ? 0
+                         : serverNode.minx->generatePassword();
+    serverNode.minx->sendMessage(addr, {0, nextGpw, msg.gpassword, msg.data});
+  };
+
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 1;
+  proxyCfg.powFullDataset = false;
+  minx::MinxProxy proxy(
+    tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0),
+    asio::ip::udp::endpoint(asio::ip::make_address("127.0.0.1"),
+                            serverNode.boundPort()),
+    proxyCfg);
+
+  waitForProxy([&]() { return proxy.hasCachedInfo(); }, 10);
+
+  // Mine valid difficulty-1 proofs for key1 and key2 using MinxProxyClient.
+  MinxMockListener dummyL;
+  minx::MinxProxyClient miner(&dummyL, /*useDataset=*/false);
+  auto mineFor = [&](const minx::Hash& skey) {
+    miner.createPoWEngine(skey);
+    auto d = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!miner.checkPoWEngine(skey) && std::chrono::steady_clock::now() < d) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    BOOST_REQUIRE(miner.checkPoWEngine(skey));
+    minx::Hash ckey{}, hdata{};
+    ckey[0] = 0xAA;
+    hdata[0] = 0xBB;
+    auto pw = miner.proveWork(ckey, hdata, skey, /*difficulty=*/1, 1, 0, 10000);
+    BOOST_REQUIRE(pw.has_value());
+    return *pw;
+  };
+  const auto pw1 = mineFor(key1);
+  const auto pw2 = mineFor(key2);
+
+  // Wait for proxy's lazy PoWEngine for key1 to finish init and verify pw1.
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  bool verified1 = false;
+  while (!verified1 && std::chrono::steady_clock::now() < deadline) {
+    verified1 = proxy.verifyProveWork(pw1);
+    if (!verified1)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  BOOST_REQUIRE(verified1);
+  BOOST_TEST(!proxy.verifyProveWork(pw2));
+
+  // Rotate upstream key to key2 and trigger channel re-handshake via gpassword=0.
+  useKey2.store(true, std::memory_order_release);
+  dropNextTicket.store(true, std::memory_order_release);
+  ProxyTestClient client;
+  client.connect(proxy.port());
+  client.sendMessage(77, 0, {1, 2, 3});
+  waitForProxy([&]() { return client.hasData(); }, 10);
+  auto reply = client.recvMsg();
+  BOOST_REQUIRE(!reply.empty());
+
+  // Wait until cached INFO reflects key2 (skey starts at byte 18 of MINX_INFO).
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool sawKey2 = false;
+  while (!sawKey2 && std::chrono::steady_clock::now() < deadline) {
+    pollAllWithProxy();
+    client.sendGetInfo(88);
+    waitForProxy([&]() { return client.hasData(); }, 5);
+    auto info = client.recvMsg();
+    if (info.size() >= 18 + 32 &&
+        std::memcmp(info.data() + 18, key2.data(), 32) == 0) {
+      sawKey2 = true;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  BOOST_REQUIRE(sawKey2);
+  client.close();
+
+  // verifyProveWork() must detect upstreamSkey_ changed, rebuild PoWEngine, and
+  // now accept pw2 while rejecting pw1.
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  bool verified2 = false;
+  while (!verified2 && std::chrono::steady_clock::now() < deadline) {
+    verified2 = proxy.verifyProveWork(pw2);
+    if (!verified2)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  BOOST_TEST(verified2);
+  BOOST_TEST(!proxy.verifyProveWork(pw1));
+
+  proxy.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

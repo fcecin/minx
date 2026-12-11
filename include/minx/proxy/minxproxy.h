@@ -191,6 +191,7 @@ private:
 
   std::vector<uint8_t> cachedInfo_;
   Hash upstreamSkey_{};
+  Hash powEngineKey_{};
   std::unique_ptr<PoWEngine> powEngine_;
   std::vector<Channel> channels_;
 

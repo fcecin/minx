@@ -90,21 +90,22 @@ void MinxProxy::stop() {
 }
 
 bool MinxProxy::verifyProveWork(const MinxProveWork& msg) {
-  if (!powEngine_ || !powEngine_->isReady()) {
-    Hash zero{};
-    if (upstreamSkey_ == zero)
-      return false;
+  Hash zero{};
+  if (upstreamSkey_ == zero)
+    return false;
 
-    if (!powEngine_) {
-      powEngine_ = std::make_unique<PoWEngine>(
-        std::span<const uint8_t>(upstreamSkey_.data(), upstreamSkey_.size()),
-        config_.powFullDataset);
-      powEngine_->initialize();
-    }
-
-    if (!powEngine_->isReady())
-      return false;
+  if (!powEngine_ || powEngineKey_ != upstreamSkey_) {
+    // Release any previous engine before allocating a new RandomX cache/dataset.
+    powEngine_.reset();
+    powEngineKey_ = upstreamSkey_;
+    powEngine_ = std::make_unique<PoWEngine>(
+      std::span<const uint8_t>(upstreamSkey_.data(), upstreamSkey_.size()),
+      config_.powFullDataset);
+    powEngine_->initialize();
   }
+
+  if (!powEngine_->isReady())
+    return false;
 
   auto releaser = powEngine_->getVM();
   randomx_vm* vm = releaser.vm();
