@@ -1,5 +1,6 @@
 #include <boost/test/unit_test.hpp>
 
+#include <minx/minxrunner.h>
 #include <minx/stdext.h>
 
 #include "minx_mock.h"
@@ -820,6 +821,39 @@ BOOST_AUTO_TEST_CASE(TestCloseSocketWhenClosedAllowsReopen) {
   waitForCondition([&]() { return serverNode.listener.stats.application == 2; },
                    3);
   BOOST_TEST(serverNode.listener.stats.application == 2);
+}
+
+// Regression: MinxRunner::stop() must pass shouldPoll=false to closeSocket()
+// so listener callbacks never run on the stop() caller thread.
+BOOST_AUTO_TEST_CASE(TestMinxRunnerStopDoesNotPollOnCallerThread) {
+  const auto callerId = std::this_thread::get_id();
+  std::atomic<bool> ranOnCaller{false};
+  std::atomic<int> received{0};
+
+  MinxMockListener srvListener;
+  srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
+                                  const minx::Bytes&) {
+    if (std::this_thread::get_id() == callerId)
+      ranOnCaller = true;
+    ++received;
+  };
+
+  minx::MinxRunner runner(&srvListener, minx::MinxConfig{.trustLoopback = true},
+                          /*taskThreads=*/1, /*powThreads=*/1);
+  uint16_t port =
+    runner.start(boost::asio::ip::make_address("127.0.0.1"), 0);
+  BOOST_REQUIRE(port > 0);
+
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket raw(
+    io, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 0));
+  minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), port);
+  const std::array<uint8_t, 2> pkt{0x01, 0xAB};
+  for (int i = 0; i < 64; ++i) {
+    raw.send_to(boost::asio::buffer(pkt), dst);
+  }
+  runner.stop();
+  BOOST_TEST(ranOnCaller.load() == false);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

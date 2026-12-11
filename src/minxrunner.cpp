@@ -72,7 +72,7 @@ void MinxRunner::stop() {
   LOGTRACE << "stop stopping";
   running_ = false;
 
-  this->closeSocket();
+  this->closeSocket(false);
 
   netIO_.stop();
   taskIO_.stop();
