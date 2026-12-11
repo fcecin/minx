@@ -854,6 +854,7 @@ BOOST_AUTO_TEST_CASE(TestMinxRunnerStopDoesNotPollOnCallerThread) {
   }
   runner.stop();
   BOOST_TEST(ranOnCaller.load() == false);
+  static_assert(std::has_virtual_destructor_v<minx::MinxListener>);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

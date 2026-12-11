@@ -30,7 +30,7 @@ All datagrams have the following header:
 
 - `uint8_t CODE`: Message code.
 
-All message codes `[0xFC..0xFF]` have an additional `uint8_t VERSION` field, which is an implementation identifier. The `VERSION` field has the following format:
+All message codes `[0xFA..0xFF]` have an additional `uint8_t VERSION` field, which is an implementation identifier. The `VERSION` field has the following format:
 
 - Lower 4 bits: `ENGINE_ID`.
 - Higher 4 bits: `FLAGS`.

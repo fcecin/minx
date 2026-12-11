@@ -161,6 +161,8 @@ struct MinxProveWork {
  */
 class MinxListener {
 public:
+  virtual ~MinxListener() = default;
+
   /**
    * Check if the application vouches for a remote address.
    * Returning `true` bypasses spam filtering, IP banning, and the
@@ -282,11 +284,10 @@ struct MinxConfig {
   std::string instanceName = "";
 
   /**
-   * If greater than zero, minimum value for any incoming MinxProveWork::time.
-   * Any PROVE_WORK message with a smaller timestamp will be rejected as
-   * untimely. This has to be used if the application is not persisting the
-   * double-spend database. A good value is probably (spendSlotSize * 2 +
-   * Minx::PROVE_WORK_FUTURE_DRIFT_SECS).
+   * If greater than zero, reject all incoming PROVE_WORK messages as untimely
+   * until the local wall clock reaches this epoch timestamp (seconds).
+   * Used when the application does not persist the double-spend database:
+   * set to bootTime + (spendSlotSize * 2 + Minx::PROVE_WORK_FUTURE_DRIFT_SECS).
    */
   uint64_t minProveWorkTimestamp = 0;
 

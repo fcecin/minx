@@ -947,9 +947,9 @@ void Minx::onReceivePacket(size_t slotIndex,
         --taskIOHandlerCount_;
       }
     }
-  } catch (const std::exception& ex) { // should never happen
+  } catch (const std::exception&) { // should never happen
     receive();
-    throw ex;
+    throw;
   }
   receive();
 }
@@ -1122,13 +1122,6 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
     }
     const uint64_t gpassword = buffer_.get<uint64_t>();
     const uint64_t spassword = buffer_.get<uint64_t>();
-    Hash ckey = buffer_.get<Hash>();
-    Hash hdata = buffer_.get<Hash>();
-    const uint64_t time = buffer_.get<uint64_t>();
-    const uint64_t nonce = buffer_.get<uint64_t>();
-    Hash solution = buffer_.get<Hash>();
-    std::vector<char> data =
-      buffer_.getRemainingBytes<std::vector<char>>(MAX_DATA_SIZE);
     bool password_matched = spassword > 0 && spendPassword(spassword);
     if (!password_matched) {
       if (!connected && !loopback) {
@@ -1138,6 +1131,13 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
         break;
       }
     }
+    Hash ckey = buffer_.get<Hash>();
+    Hash hdata = buffer_.get<Hash>();
+    const uint64_t time = buffer_.get<uint64_t>();
+    const uint64_t nonce = buffer_.get<uint64_t>();
+    Hash solution = buffer_.get<Hash>();
+    std::vector<char> data =
+      buffer_.getRemainingBytes<std::vector<char>>(MAX_DATA_SIZE);
     MinxProveWork msg{version, gpassword, spassword, ckey,           hdata,
                       time,    nonce,     solution,  std::move(data)};
     LOGTRACE << "onProcessPacket MINX_PROVE_WORK" << SVAR(msg);
@@ -1183,8 +1183,7 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
       break;
     }
     auto data = buffer_.getRemainingBytesSpan(MAX_DATA_SIZE);
-    LOGTRACE << "onProcessPacket MINX_APPLICATION message too short"
-             << VAR(code) << VAR(data);
+    LOGTRACE << "onProcessPacket MINX_APPLICATION" << VAR(code) << VAR(data);
     listener_->incomingApplication(remoteAddr_, code,
                                    {data.begin(), data.end()});
   } break;
