@@ -257,14 +257,15 @@ public:
   // -----------------------------------------------------------------------
 
   enum class AbuseSignal : uint8_t {
-    // Strong: single occurrence is sufficient evidence of off-path
-    // injection or a deliberate resource attack.
+    // Soft: individual occurrences are plausibly off-path spoofing, wire
+    // corruption, races against our own GC or peer restart, stale retransmits,
+    // or MTU issues. Never hard-ban a claimed source IP on an unauthenticated
+    // packet.
     FORGED_SESSION_TOKEN_CHANNEL = 0,
     FORGED_SESSION_TOKEN_HS_CLOSE = 1,
+    // Strong: single occurrence proves an authenticated peer (holding the
+    // valid session token) violated a hard protocol limit.
     REORDER_CAP_BREACH = 2,
-    // Soft: individual occurrences are plausibly noise (wire
-    // corruption, races against our own GC, stale retransmits, MTU
-    // issues). Sustained occurrences from one peer are abuse.
     CRC_FAILURE = 3,
     STRAY_HS_CLOSE = 4,
     STRAY_CHANNEL_PACKET = 5,
@@ -273,10 +274,10 @@ public:
 
   static constexpr bool isStrongAbuseSignal(AbuseSignal s) {
     switch (s) {
-    case AbuseSignal::FORGED_SESSION_TOKEN_CHANNEL:
-    case AbuseSignal::FORGED_SESSION_TOKEN_HS_CLOSE:
     case AbuseSignal::REORDER_CAP_BREACH:
       return true;
+    case AbuseSignal::FORGED_SESSION_TOKEN_CHANNEL:
+    case AbuseSignal::FORGED_SESSION_TOKEN_HS_CLOSE:
     case AbuseSignal::CRC_FAILURE:
     case AbuseSignal::STRAY_HS_CLOSE:
     case AbuseSignal::STRAY_CHANNEL_PACKET:

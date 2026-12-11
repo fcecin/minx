@@ -3573,6 +3573,9 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalForgedSessionTokenChannel) {
   BOOST_TEST(bobL.abuses[0].cid == 31u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
              static_cast<int>(Rudp::AbuseSignal::FORGED_SESSION_TOKEN_CHANNEL));
+  // Forged token on an unauthenticated UDP packet must be soft (never IP-ban
+  // a possibly spoofed source address).
+  BOOST_TEST(Rudp::isStrongAbuseSignal(bobL.abuses[0].signal) == false);
 }
 
 BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalForgedHsClose) {
@@ -3616,6 +3619,7 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalForgedHsClose) {
   BOOST_TEST(bobL.abuses[0].cid == 33u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
              static_cast<int>(Rudp::AbuseSignal::FORGED_SESSION_TOKEN_HS_CLOSE));
+  BOOST_TEST(Rudp::isStrongAbuseSignal(bobL.abuses[0].signal) == false);
 }
 
 BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalReorderCapBreach) {
@@ -3660,6 +3664,8 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalReorderCapBreach) {
   BOOST_TEST(bobL.abuses[0].cid == 35u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
              static_cast<int>(Rudp::AbuseSignal::REORDER_CAP_BREACH));
+  // Reaching reorder requires passing the 64-bit session token -> strong.
+  BOOST_TEST(Rudp::isStrongAbuseSignal(bobL.abuses[0].signal) == true);
 }
 
 // ---------------------------------------------------------------------------

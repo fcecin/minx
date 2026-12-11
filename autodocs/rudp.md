@@ -143,11 +143,14 @@ Pure API surface details live in the API reference below.
   BEFORE CRC verification, closing the attack vector where
   deliberate corruption would otherwise consume bandwidth + CPU for
   free.
-- **Abuse feedback is two-track.** Strong signals (forged tokens,
-  reorder cap breach) → `Minx::banAddress`. Soft (CRC failure,
-  stray packets, truncated headers) → `Minx::checkSpam`. The
-  `Listener::onAbuse` hook fires for both regardless of whether a
-  `Minx*` was provided at construction.
+- **Abuse feedback is two-track.** Strong signals (authenticated
+  reorder cap breach) → `Minx::banAddress`. Soft (forged session
+  tokens, CRC failure, stray packets, truncated headers) →
+  `Minx::checkSpam`, because an unauthenticated wrong token does not
+  prove sender identity and can arise from off-path spoofing or
+  in-flight packets across a peer restart. The `Listener::onAbuse`
+  hook fires for both regardless of whether a `Minx*` was provided at
+  construction.
 - **Unreliable bytes don't enter `RudpStream`'s read path.** The
   reliable byte stream is the contract; unreliable arrivals are
   out-of-band to it. By default they're dropped; the application
@@ -295,14 +298,14 @@ Strong (`isStrongAbuseSignal(s) == true`):
 
 | Value | Meaning |
 |---|---|
-| `FORGED_SESSION_TOKEN_CHANNEL` | CHANNEL packet with right cid but wrong token |
-| `FORGED_SESSION_TOKEN_HS_CLOSE` | HS_CLOSE on existing ESTABLISHED channel with wrong token |
-| `REORDER_CAP_BREACH` | Peer overran reorder buffer |
+| `REORDER_CAP_BREACH` | Authenticated peer overran reorder buffer |
 
 Soft (`isStrongAbuseSignal(s) == false`):
 
 | Value | Meaning |
 |---|---|
+| `FORGED_SESSION_TOKEN_CHANNEL` | CHANNEL packet with right cid but wrong token |
+| `FORGED_SESSION_TOKEN_HS_CLOSE` | HS_CLOSE on existing ESTABLISHED channel with wrong token |
 | `CRC_FAILURE` | CRC32C trailer didn't match |
 | `STRAY_HS_CLOSE` | HS_CLOSE for unknown / non-ESTABLISHED channel |
 | `STRAY_CHANNEL_PACKET` | CHANNEL packet for unknown / non-ESTABLISHED channel |
