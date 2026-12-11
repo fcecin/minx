@@ -164,8 +164,17 @@ void RudpStream::doClose(bool tearDownChannel) {
     });
   }
 
-  if (tearDownChannel && rudp()) {
-    rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION);
+  if (tearDownChannel) {
+    if (rudp()) {
+      rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION);
+    }
+  } else {
+    inboundChunks_.clear();
+    frontOffset_ = 0;
+    inboundBytes_ = 0;
+    if (rudp()) {
+      rudp()->updateReceiveBuffer(peer(), channelId(), 0, 0);
+    }
   }
 }
 

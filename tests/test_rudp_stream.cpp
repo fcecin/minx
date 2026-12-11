@@ -1474,4 +1474,58 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamSurvivingRudpDestructionIsSafe) {
   BOOST_TEST(ec == boost::asio::error::eof);
 }
 
+// Regression (M9): detaching a full RudpStream must drop unread inbound chunks
+// and reset rxAppBufferedBytes in Rudp so the underlying channel's receive
+// window is not frozen at 0.
+BOOST_AUTO_TEST_CASE(TestRudpStreamDetachRestoresReceiveWindow) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.maxReorderBytesPerChannel = 16'384;
+  cfg.rngSeed = 0xA24CE;
+  StreamSideListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xC4B;
+  StreamSideListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(11290), bA = makeAddr(11291);
+  StreamWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  boost::asio::io_context io;
+  auto aliceStream = std::make_shared<RudpStream>(io.get_executor());
+  auto bobStream = std::make_shared<RudpStream>(io.get_executor());
+  bobStream->setMaxReceiveBufferBytes(2048);
+  wire.bindStreams(aliceStream, bobStream, 1);
+
+  uint64_t now = 1000;
+  establish(io, alice, bob, wire, now, aA, 1);
+
+  // Fill bobStream's 2048-byte receive window without reading.
+  std::vector<uint8_t> fill(2048, 0xAB);
+  bool writeDone = false;
+  aliceStream->async_write_some(
+    boost::asio::buffer(fill),
+    [&](boost::system::error_code, std::size_t) { writeDone = true; });
+  step(io, alice, bob, wire, now);
+  BOOST_REQUIRE(writeDone);
+  BOOST_REQUIRE_EQUAL(bobStream->available(), 2048u);
+
+  const auto stBefore = alice.transportStatsFor(bA, 1);
+  BOOST_REQUIRE(stBefore.has_value());
+  BOOST_REQUIRE_LE(stBefore->peerMaxDataBytes, 2048u);
+
+  // Detaching bobStream must clear inboundBytes_ and reopen the channel's rwnd.
+  bobStream->detach();
+  BOOST_CHECK_EQUAL(bobStream->available(), 0u);
+  BOOST_CHECK(bob.isEstablished(aA, 1));
+  step(io, alice, bob, wire, now += 1000);
+
+  const auto stAfter = alice.transportStatsFor(bA, 1);
+  BOOST_REQUIRE(stAfter.has_value());
+  BOOST_TEST(stAfter->peerMaxDataBytes > stBefore->peerMaxDataBytes,
+             "Detaching RudpStream must reopen channel receive window ("
+               << stAfter->peerMaxDataBytes << " vs "
+               << stBefore->peerMaxDataBytes << ")");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
