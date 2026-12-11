@@ -299,7 +299,9 @@ struct MinxConfig {
   uint64_t minProveWorkTimestamp = 0;
 
   /**
-   * Duration of each PoW spend table time slot in seconds.
+   * Duration of each PoW spend table time slot in seconds (must be >= 1).
+   * Effective future-drift tolerance is min(PROVE_WORK_FUTURE_DRIFT_SECS,
+   * spendSlotSize) so accepted timestamps always map into the 3-slot table.
    */
   uint64_t spendSlotSize = DEFAULT_SPEND_SLOT_SIZE_SECS;
 

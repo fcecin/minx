@@ -67,6 +67,9 @@ Minx::Minx(MinxListener* listener, const MinxConfig config)
   if (!listener_) {
     throw std::runtime_error("listener cannot be nullptr");
   }
+  if (config_.spendSlotSize == 0) {
+    throw std::invalid_argument("spendSlotSize must be >= 1");
+  }
   recvBuffersInfo_ = std::make_unique<RecvSlot[]>(config.recvBuffersSize);
   recvBuffers_ = std::make_unique<RecvBufferType[]>(config.recvBuffersSize);
   for (size_t i = 0; i < config.recvBuffersSize; ++i) {
@@ -377,8 +380,15 @@ int Minx::queryPoW(const uint64_t time, const Hash& solution,
     now = getSecsSinceEpoch();
   }
   bool forceSpendCacheUpdate = false;
+  // Effective future-drift cap: after updatePoWSpendCacheInternal(now),
+  // spend_ covers [c - S, c + 2S) (or [0, 2S) when c == 0), where
+  // c = floor(now / S) * S and S = spendSlotSize. Capping future drift to
+  // min(PROVE_WORK_FUTURE_DRIFT_SECS, S) is necessary and sufficient for
+  // slot_index = floor((time - spendBaseTime_) / S) < spend_.size() for all S >= 1.
+  const uint64_t maxFutureDrift =
+    std::min<uint64_t>(PROVE_WORK_FUTURE_DRIFT_SECS, config_.spendSlotSize);
   std::shared_lock read_lock(spendMutex_);
-  if (time < spendBaseTime_ || time > now + PROVE_WORK_FUTURE_DRIFT_SECS) {
+  if (time < spendBaseTime_ || (time > now && (time - now) > maxFutureDrift)) {
     return MINX_SOLUTION_UNTIMELY;
   }
   size_t slot_index = (time - spendBaseTime_) / config_.spendSlotSize;
@@ -420,7 +430,10 @@ uint64_t Minx::updatePoWSpendCacheInternal(uint64_t epochSecs) {
   }
   const uint64_t current_slot_time =
     (now / config_.spendSlotSize) * config_.spendSlotSize;
-  const uint64_t target_base_time = current_slot_time - config_.spendSlotSize;
+  const uint64_t target_base_time =
+    (current_slot_time >= config_.spendSlotSize)
+      ? (current_slot_time - config_.spendSlotSize)
+      : 0;
   if (target_base_time < spendBaseTime_ ||
       target_base_time >=
         spendBaseTime_ + (spend_.size() * config_.spendSlotSize)) {

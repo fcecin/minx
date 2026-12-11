@@ -188,4 +188,54 @@ BOOST_AUTO_TEST_CASE(TestProcessPoWCallbackCanQuerySpendCache) {
   BOOST_TEST(rl.queryResult == minx::MINX_SOLUTION_SPENT);
 }
 
+// Regression (Scan #2 L4): spendSlotSize == 0 must be rejected at construction,
+// and small spendSlotSize (< PROVE_WORK_FUTURE_DRIFT_SECS, e.g. 2 or 10 as
+// used in downstream test suites) must clamp future drift to spendSlotSize so
+// queryPoW() never throws "double-spend logic error" even across forced cache
+// refreshes or near-zero epoch timestamps.
+BOOST_AUTO_TEST_CASE(TestSmallSpendSlotSizeNeverThrowsInQueryPoW) {
+  MinxMockListener l;
+  BOOST_CHECK_THROW(minx::Minx(&l, minx::MinxConfig{.spendSlotSize = 0}),
+                    std::invalid_argument);
+
+  for (uint64_t slotSize : {1ULL, 2ULL, 10ULL, 299ULL, 300ULL, 3600ULL}) {
+    minx::Minx m(&l, minx::MinxConfig{.spendSlotSize = slotSize});
+    const uint64_t maxDrift =
+      std::min<uint64_t>(minx::Minx::PROVE_WORK_FUTURE_DRIFT_SECS, slotSize);
+
+    // Exhaustively test every intra-slot offset (or key offsets for large slots)
+    // including the worst-case last second of a slot (offset = slotSize - 1),
+    // forcing a cache refresh on every query.
+    std::vector<uint64_t> offsets = {0, slotSize - 1};
+    if (slotSize > 2)
+      offsets.push_back(slotSize / 2);
+
+    const uint64_t baseSlot = 100 * slotSize;
+    for (uint64_t off : offsets) {
+      const uint64_t now = baseSlot + off;
+      // Force spend_ behind `now` so queryPoW hits the write-lock refresh path.
+      m.updatePoWSpendCache(baseSlot - 5 * slotSize);
+      BOOST_TEST(m.queryPoW(now + maxDrift, makeHash(1), now) ==
+                 minx::MINX_SOLUTION_UNSPENT);
+      BOOST_TEST(m.queryPoW(now + maxDrift + 1, makeHash(2), now) ==
+                 minx::MINX_SOLUTION_UNTIMELY);
+      BOOST_TEST(m.queryPoW(now + 299, makeHash(3), now) ==
+                 (299 <= maxDrift ? minx::MINX_SOLUTION_UNSPENT
+                                  : minx::MINX_SOLUTION_UNTIMELY));
+      BOOST_TEST(m.queryPoW(std::numeric_limits<uint64_t>::max(), makeHash(4),
+                            now) == minx::MINX_SOLUTION_UNTIMELY);
+    }
+
+    // Near-zero timestamp (now < slotSize) must not underflow target_base_time.
+    if (slotSize > 1) {
+      const uint64_t smallNow = slotSize - 1;
+      m.updatePoWSpendCache(smallNow);
+      BOOST_TEST(m.queryPoW(smallNow + maxDrift, makeHash(5), smallNow) ==
+                 minx::MINX_SOLUTION_UNSPENT);
+      BOOST_TEST(m.queryPoW(smallNow + maxDrift + 1, makeHash(6), smallNow) ==
+                 minx::MINX_SOLUTION_UNTIMELY);
+    }
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
