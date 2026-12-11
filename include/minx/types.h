@@ -90,9 +90,10 @@ inline std::string hashToBinaryString(const minx::Hash& hash) {
 }
 
 struct SecureHashHasher {
-  std::size_t operator()(const std::array<unsigned char, 32>& arr) const {
+  std::size_t operator()(const Hash& arr) const {
     size_t hash_value;
-    std::memcpy(&hash_value, arr.data(), sizeof(size_t));
+    std::memcpy(&hash_value, arr.data() + arr.size() - sizeof(size_t),
+                sizeof(size_t));
     return hash_value;
   }
 };

@@ -93,4 +93,24 @@ BOOST_AUTO_TEST_CASE(TestHexConversions) {
   BOOST_TEST(hexOut == hex);
 }
 
+BOOST_AUTO_TEST_CASE(TestSecureHashHasherUsesTrailingBytes) {
+  minx::SecureHashHasher hasher;
+  minx::Hash a{};
+  minx::Hash b{};
+  // Both hashes have 64 leading zero bits (high-difficulty PoW solutions) and
+  // differ only in their trailing bytes.
+  a[31] = 0x01;
+  a[24] = 0x11;
+  b[31] = 0x02;
+  b[24] = 0x22;
+
+  const size_t ha = hasher(a);
+  const size_t hb = hasher(b);
+  BOOST_TEST(ha != 0u);
+  BOOST_TEST(hb != 0u);
+  BOOST_TEST(ha != hb);
+  BOOST_TEST((ha & 0xFFu) == 0x11u);
+  BOOST_TEST((hb & 0xFFu) == 0x22u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
