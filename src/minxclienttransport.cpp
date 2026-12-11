@@ -34,11 +34,19 @@ MinxClientTransport::~MinxClientTransport() { stop(); }
 
 bool MinxClientTransport::start(uint16_t localPort) {
   if (udp_) {
+    if (started_)
+      return true;
+    netIO_.restart();
+    taskIO_.restart();
     taskIOWorkGuard_ = std::make_unique<
       boost::asio::executor_work_guard<IOContext::executor_type>>(
       taskIO_.get_executor());
-    SockAddr localAddr(boost::asio::ip::udp::v6(), localPort);
-    udp_->openSocket(localAddr, netIO_, taskIO_);
+    const SockAddr localAddr(serverAddr_.protocol(), localPort);
+    if (udp_->openSocket(localAddr, netIO_, taskIO_) == 0) {
+      taskIOWorkGuard_.reset();
+      return false;
+    }
+    started_ = true;
     netIOThread_ = std::thread([this]() { runIOContext(netIO_); });
     taskIOThread_ = std::thread([this]() { runIOContext(taskIO_); });
     return true;
@@ -51,6 +59,9 @@ bool MinxClientTransport::start(uint16_t localPort) {
 
 void MinxClientTransport::stop() {
   if (udp_) {
+    if (!started_)
+      return;
+    started_ = false;
     udp_->closeSocket(false);
     if (taskIOWorkGuard_) {
       taskIOWorkGuard_->reset();
@@ -62,6 +73,8 @@ void MinxClientTransport::stop() {
       netIOThread_.join();
     if (taskIOThread_.joinable())
       taskIOThread_.join();
+    netIO_.restart();
+    taskIO_.restart();
   }
   if (tcp_) {
     tcp_->disconnect();

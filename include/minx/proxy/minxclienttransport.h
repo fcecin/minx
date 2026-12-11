@@ -107,6 +107,7 @@ private:
   // UDP mode members (null in TCP mode)
   std::unique_ptr<Minx> udp_;
   SockAddr serverAddr_;
+  bool started_ = false;
   IOContext netIO_;
   IOContext taskIO_;
   std::unique_ptr<boost::asio::executor_work_guard<IOContext::executor_type>>

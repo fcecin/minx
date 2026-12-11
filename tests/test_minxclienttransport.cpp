@@ -115,4 +115,44 @@ BOOST_AUTO_TEST_CASE(TestWrongModeReturnsFalse) {
   BOOST_TEST_MESSAGE("--- Wrong Mode Test Complete ---");
 }
 
+// Regression (H9): UDP MinxClientTransport must match the local socket protocol
+// to serverAddr_ (supporting IPv4 endpoints), guard double start(), and
+// restart IOContexts so stop() -> start() cycles work.
+BOOST_AUTO_TEST_CASE(TestUdpIpv4AndStopRestartCycle) {
+  TestNode server("ServerV4", "127.0.0.1", 0);
+  registerNode(server);
+  server.startNetwork(1);
+  server.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                  const minx::MinxGetInfo& msg) {
+    server.minx->sendInfo(addr, {0, server.minx->generatePassword(),
+                                 msg.gpassword, 1, server.key, {}});
+  };
+  minx::SockAddr serverAddr(boost::asio::ip::address_v4::loopback(),
+                            server.boundPort());
+
+  MinxMockListener clientListener;
+  std::atomic<int> infos{0};
+  clientListener.onInfo = [&](const minx::SockAddr&, const minx::MinxInfo&) {
+    ++infos;
+  };
+
+  minx::MinxClientTransport client(&clientListener, serverAddr);
+  client.setUseDataset(false);
+  BOOST_REQUIRE(client.start(0));
+  BOOST_REQUIRE(client.start(0)); // double start() must be a safe no-op
+
+  client.sendGetInfo({0, client.generatePassword(), {}});
+  waitForCondition([&]() { return infos.load() >= 1; }, 5);
+  BOOST_CHECK_EQUAL(infos.load(), 1);
+
+  // Stop and restart must work cleanly (restarting netIO_ and taskIO_).
+  client.stop();
+  BOOST_REQUIRE(client.start(0));
+  client.sendGetInfo({0, client.generatePassword(), {}});
+  waitForCondition([&]() { return infos.load() >= 2; }, 5);
+  BOOST_CHECK_EQUAL(infos.load(), 2);
+
+  client.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
