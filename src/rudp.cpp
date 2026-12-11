@@ -428,6 +428,8 @@ bool Rudp::registerChannel(const SockAddr& peer, uint32_t channel_id,
   cs->handshakeRetries = 0;
   cs->lastHandshakeAttemptUs = currentTimeUs_;
   cs->hasFirstHandshakeSent = false;
+  cs->firstHandshakeClockValid = false;
+  foldChannelDeadline(*cs);
   return true;
 }
 
@@ -1299,6 +1301,19 @@ void Rudp::initClockIfNeeded(uint64_t now_us) {
     clockInitialized_ = true;
     heartbeatDeadlineUs_ = now_us + baseTickIntervalUs_;
     nextDeadlineUs_ = heartbeatDeadlineUs_;
+    // Rebase channels registered before the first tick()/onPacket() so a
+    // real monotonic clock epoch does not trigger immediate IDLE eviction,
+    // spurious handshake retries, or bogus memory-integral spikes.
+    for (auto& [_, peerState] : peers_) {
+      for (auto& [__, cs] : peerState.channels) {
+        cs.lastActivityUs = now_us;
+        cs.metricsLastUpdateUs = now_us;
+        cs.lastHandshakeAttemptUs = now_us;
+        cs.firstHandshakeSentUs = now_us;
+        cs.ackWaitSinceUs = now_us;
+        cs.bucketLastRefillUs = now_us;
+      }
+    }
   }
 }
 
@@ -1377,6 +1392,7 @@ void Rudp::flush() {
         if (!cs.hasFirstHandshakeSent) {
           cs.hasFirstHandshakeSent = true;
           cs.firstHandshakeSentUs = currentTimeUs_;
+          cs.firstHandshakeClockValid = clockInitialized_;
           cs.lastHandshakeAttemptUs = currentTimeUs_;
           emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
         }
@@ -1486,6 +1502,7 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
         if (!cs.hasFirstHandshakeSent) {
           cs.hasFirstHandshakeSent = true;
           cs.firstHandshakeSentUs = now_us;
+          cs.firstHandshakeClockValid = true;
           cs.lastHandshakeAttemptUs = now_us;
           emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
         }
@@ -1820,9 +1837,10 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     return;
   }
   cs->lastActivityUs = currentTimeUs_;
-  // Unambiguous initial RTT sample when no OPEN retry occurred.
-  if (cs->hasFirstHandshakeSent && cs->handshakeRetries == 0 &&
-      currentTimeUs_ >= cs->firstHandshakeSentUs) {
+  // Unambiguous initial RTT sample when no OPEN retry occurred and the
+  // initial OPEN was sent after the clock was initialized.
+  if (cs->hasFirstHandshakeSent && cs->firstHandshakeClockValid &&
+      cs->handshakeRetries == 0 && currentTimeUs_ >= cs->firstHandshakeSentUs) {
     updateRtt(*cs, currentTimeUs_ - cs->firstHandshakeSentUs,
               /*ackDelayUs=*/0);
   }

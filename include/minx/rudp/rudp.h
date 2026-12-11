@@ -471,6 +471,7 @@ private:
     uint64_t lastHandshakeAttemptUs = 0;
     uint64_t firstHandshakeSentUs = 0;
     bool hasFirstHandshakeSent = false;
+    bool firstHandshakeClockValid = false;
     size_t handshakeRetries = 0;
     bool weInitiated = false;
 

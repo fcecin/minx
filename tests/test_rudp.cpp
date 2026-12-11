@@ -4945,4 +4945,63 @@ BOOST_AUTO_TEST_CASE(TestRudpMaxSizeUnreliableNotDroppedBySackRanges) {
   BOOST_TEST(aliceL.received[0].data == maxUnrel);
 }
 
+// Regression:
+// 1) Channels registered & pushed before the first tick(now_us) with a real
+//    monotonic epoch (e.g. 10,000s) must be rebased instead of immediately
+//    evicted as IDLE or accumulating a bogus memory-byte-seconds spike.
+// 2) registerChannel() on an already-clocked Rudp must fold the new channel's
+//    immediate OPEN deadline into nextDeadlineUs().
+BOOST_AUTO_TEST_CASE(TestRudpPreClockChannelRebaseAndRegisterDeadlineFold) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::seconds(5);
+  cfg.channelInactivityTimeout = std::chrono::seconds(30);
+  cfg.rngSeed = 0xAA70;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA71;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(40970), bA = makeAddr(40971);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  // Register and push BEFORE any tick() or onPacket() call.
+  auto h1 = aliceL.registerChannel(alice, bA, 14);
+  BOOST_REQUIRE(h1 != nullptr);
+  BOOST_REQUIRE(alice.push(bA, 14, B("hello-pre-clock"), true));
+  alice.flush(); // emits HS_OPEN while clockInitialized_ == false
+
+  // First real steady_clock timestamp is 10,000 seconds!
+  uint64_t now = 10'000'000'000ULL;
+  alice.tick(now);
+  BOOST_REQUIRE_EQUAL(alice.channelCount(bA), 1u);
+  BOOST_TEST(!h1->closed);
+
+  // Handshake completes cleanly and delivers the pre-clock queued message,
+  // without corrupting memoryByteSeconds or SRTT.
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 14));
+  BOOST_REQUIRE(bob.isEstablished(aA, 14));
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("hello-pre-clock"));
+  const auto m = alice.metricsFor(bA, 14);
+  BOOST_REQUIRE(m.has_value());
+  BOOST_TEST(m->memoryByteSeconds < 100u);
+  const auto st = alice.transportStatsFor(bA, 14);
+  BOOST_REQUIRE(st.has_value());
+  BOOST_TEST(st->srttUs <= 200'000u);
+
+  // Part 2: registerChannel() after clock is initialized must fold nextDeadlineUs()
+  // down from heartbeatDeadlineUs_ (now + 5s) to now so an event loop sends HS_OPEN immediately.
+  minx::RudpConfig cfg2;
+  cfg2.baseTickInterval = std::chrono::seconds(5);
+  cfg2.rngSeed = 0xAA72;
+  TestListener carolL;
+  Rudp carol(&carolL, cfg2);
+  carol.tick(now);
+  BOOST_REQUIRE_EQUAL(carol.nextDeadlineUs(), now + 5'000'000ULL);
+  BOOST_REQUIRE(carolL.registerChannel(carol, bA, 15) != nullptr);
+  BOOST_CHECK_EQUAL(carol.nextDeadlineUs(), now);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
