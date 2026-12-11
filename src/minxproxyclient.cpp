@@ -65,6 +65,10 @@ void MinxProxyClient::disconnect() {
   LOGDEBUG << "disconnected";
 }
 
+// WONTFIX: intentionally uses simple io_.stop() + join() + io_.restart()
+// rather than posting a socket-closing drain lambda onto io_, which is fragile
+// across callback-initiated disconnect() -> reconnect() cycles on a reusable
+// io_context.
 void MinxProxyClient::stopIoThread() {
   if (workGuard_) {
     workGuard_->reset();

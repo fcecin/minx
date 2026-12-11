@@ -63,7 +63,10 @@ public:
 
   // -- Send methods (mirror Minx interface) --
   // The addr parameter is ignored (there's only one peer: the proxy).
-  // Not thread-safe: callers must serialize send calls.
+  // WONTFIX (single-caller contract): send*(), generatePassword(), and PoW
+  // mining helpers are intentionally unsynchronized (no mutexes). Adding a
+  // write mutex around blocking sendRaw() would also risk lock inversion if a
+  // listener callback sends while another thread disconnects and joins.
 
   void sendGetInfo(const SockAddr& addr, const MinxGetInfo& msg);
   void sendMessage(const SockAddr& addr, const MinxMessage& msg);

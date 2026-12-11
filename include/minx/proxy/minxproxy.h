@@ -114,6 +114,9 @@ public:
   /** Stop the proxy synchronously. Joins the event-loop thread. */
   void stop();
 
+  // Diagnostic / observability getters: intentionally read underlying
+  // containers directly instead of maintaining shadow atomic counters that
+  // can drift from container state (WONTFIX).
   size_t clientCount() const { return server_.clientCount(); }
   bool hasCachedInfo() const { return !cachedInfo_.empty(); }
   size_t pendingCount() const { return pendingResponses_.size(); }

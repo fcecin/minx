@@ -107,6 +107,9 @@ void TcpSession::send(const std::vector<uint8_t>& data) {
 }
 
 void TcpSession::readHeader() {
+  // Possible TODO: arm an optional per-session read/idle timer here if
+  // TcpServer ever needs slowloris / idle-connection eviction (requires a
+  // keepalive protocol for long-lived idle MinxProxyClient sessions).
   if (closed_) {
     LOGTRACE << "readHeader skip (closed)" << VAR(label_);
     return;
@@ -207,6 +210,8 @@ void TcpServer::accept() {
         return;
       }
 
+      // Possible TODO: optional per-IP connection cap alongside maxClients_
+      // if exposed directly to untrusted public traffic (mind NAT / loopback).
       if (sessions_.size() >= maxClients_) {
         LOGWARNING << "connection limit reached (" << maxClients_
                    << "), rejecting";

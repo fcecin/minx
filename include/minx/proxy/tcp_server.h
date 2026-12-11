@@ -90,9 +90,17 @@ public:
   ~TcpServer();
 
   void stop();
+  // Diagnostic getter: intentionally reads sessions_.size() directly rather
+  // than duplicating container state into a shadow atomic counter (WONTFIX).
   size_t clientCount() const { return sessions_.size(); }
   boost::asio::io_context& io() { return io_; }
   uint16_t port() const { return port_; }
+
+  // Possible TODO: optional read/idle timeout per TcpSession and optional
+  // per-IP connection cap if TcpServer is exposed directly to hostile public
+  // traffic without a front proxy. Not enabled by default because
+  // MinxProxyClient holds long-lived idle TCP connections without keepalives,
+  // and a default per-IP cap breaks shared-NAT / local multi-client setups.
 
 private:
   friend class TcpSession;
