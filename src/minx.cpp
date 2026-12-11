@@ -948,6 +948,7 @@ void Minx::onReceivePacket(size_t slotIndex,
       }
     }
   } catch (const std::exception&) { // should never happen
+    slot.busy_.store(false, std::memory_order_release);
     receive();
     throw;
   }

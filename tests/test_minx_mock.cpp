@@ -857,4 +857,67 @@ BOOST_AUTO_TEST_CASE(TestMinxRunnerStopDoesNotPollOnCallerThread) {
   static_assert(std::has_virtual_destructor_v<minx::MinxListener>);
 }
 
+// Regression (Fable #6): if isConnected() throws inside onReceivePacket(),
+// the receive slot's busy_ flag must still be cleared so the ring buffer never
+// wedges permanently when wrapping back to that slot.
+BOOST_AUTO_TEST_CASE(TestOnReceivePacketThrowClearsSlotBusy) {
+  struct ThrowingConnectedListener : public minx::MinxListener {
+    std::atomic<int> calls{0};
+    std::atomic<int> apps{0};
+    bool isConnected(const minx::SockAddr&) override {
+      if (calls.fetch_add(1) == 0) {
+        throw std::runtime_error("transient isConnected error");
+      }
+      return false;
+    }
+    void incomingApplication(const minx::SockAddr&, uint8_t,
+                             const minx::Bytes&) override {
+      ++apps;
+    }
+  };
+
+  ThrowingConnectedListener listener;
+  minx::MinxConfig cfg{};
+  cfg.recvBuffersSize = 1; // single slot: leaking busy_ wedges immediately
+  cfg.trustLoopback = true;
+  minx::Minx srv(&listener, cfg);
+
+  minx::IOContext netio, taskio;
+  uint16_t port =
+    srv.openSocket(boost::asio::ip::make_address("127.0.0.1"), 0, netio, taskio);
+  BOOST_REQUIRE(port > 0);
+
+  boost::asio::io_context clientIo;
+  boost::asio::ip::udp::socket raw(
+    clientIo, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 0));
+  minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), port);
+  const std::array<uint8_t, 2> pkt{0x05, 0x77};
+
+  // Packet 1 triggers the throw inside onReceivePacket().
+  raw.send_to(boost::asio::buffer(pkt), dst);
+  bool caught = false;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!caught && std::chrono::steady_clock::now() < deadline) {
+    try {
+      netio.poll();
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_REQUIRE(caught);
+
+  // Packet 2 must reuse slot 0 and be delivered cleanly (not stuck on 1ms retry).
+  raw.send_to(boost::asio::buffer(pkt), dst);
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (listener.apps.load() < 1 &&
+         std::chrono::steady_clock::now() < deadline) {
+    netio.poll();
+    taskio.poll();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_TEST(listener.apps.load() == 1);
+  srv.closeSocket(true);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

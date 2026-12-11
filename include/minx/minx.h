@@ -169,6 +169,12 @@ public:
    * ticket requirement for this packet. The application is responsible
    * for authenticating the source at a higher layer (e.g., signature
    * verification on the message payload).
+   *
+   * NOTE: Unlike the `incoming*` callbacks (which run only on `taskIO`),
+   * `isConnected()` is also called on the `netIO` strand for fast-path
+   * banned-IP early drop. Implementations MUST be thread-safe whenever
+   * `netIO` and `taskIO` run on separate threads.
+   *
    * @param addr Remote UDP socket sender address.
    * @return `true` if `addr` is trusted, `false` otherwise.
    */
