@@ -645,17 +645,26 @@ const Rudp::ChannelState* Rudp::findChannel(const SockAddr& peer,
 
 Rudp::ChannelState* Rudp::getOrCreateChannel(const SockAddr& peer,
                                              uint32_t channel_id) {
-  auto& peerState = peers_[peer];
-  auto cit = peerState.channels.find(channel_id);
-  if (cit != peerState.channels.end()) {
-    return &cit->second;
+  auto pit = peers_.find(peer);
+  if (pit != peers_.end()) {
+    auto cit = pit->second.channels.find(channel_id);
+    if (cit != pit->second.channels.end()) {
+      return &cit->second;
+    }
+    if (pit->second.channels.size() >= config_.maxChannelsPerPeer) {
+      LOGDEBUG << "channel cap reached for peer" << SVAR(peer)
+               << VAR(pit->second.channels.size());
+      return nullptr;
+    }
+    auto& cs = pit->second.channels[channel_id];
+    resetChannel(cs);
+    return &cs;
   }
-  if (peerState.channels.size() >= config_.maxChannelsPerPeer) {
-    LOGDEBUG << "channel cap reached for peer" << SVAR(peer)
-             << VAR(peerState.channels.size());
+  if (config_.maxChannelsPerPeer == 0) {
+    LOGDEBUG << "channel cap reached for peer" << SVAR(peer);
     return nullptr;
   }
-  auto& cs = peerState.channels[channel_id];
+  auto& cs = peers_[peer].channels[channel_id];
   resetChannel(cs);
   return &cs;
 }
@@ -1656,6 +1665,11 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     return;
   }
 
+  if (kind != HS_OPEN && kind != HS_ACCEPT) {
+    LOGDEBUG << "drop: unknown handshake kind" << VAR(kind);
+    return;
+  }
+
   if (body.size() < HANDSHAKE_OPEN_ACCEPT_BODY_SIZE) {
     LOGDEBUG << "drop: handshake packet too short" << VAR(body.size());
     reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
@@ -1667,24 +1681,23 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
   const uint32_t peerInitMaxData = buf.get<uint32_t>();
   const uint16_t peerInitRwndMsgs = buf.get<uint16_t>();
 
-  ChannelState* cs = getOrCreateChannel(peer, channel_id);
-  if (!cs)
-    return;
-  cs->lastActivityUs = currentTimeUs_;
-
-  auto applyPeerFlowInit = [&]() {
-    cs->peerMaxDataBytes =
+  auto applyPeerFlowInit = [&](ChannelState& cs) {
+    cs.peerMaxDataBytes =
       (peerInitMaxData > 0)
         ? static_cast<uint64_t>(peerInitMaxData)
         : static_cast<uint64_t>(config_.maxReorderBytesPerChannel);
-    cs->peerMaxMsgId =
+    cs.peerMaxMsgId =
       (peerInitRwndMsgs > 0)
         ? static_cast<uint32_t>(peerInitRwndMsgs)
         : static_cast<uint32_t>(config_.maxReorderMessagesPerChannel);
   };
 
-  switch (kind) {
-  case HS_OPEN: {
+  if (kind == HS_OPEN) {
+    ChannelState* cs = getOrCreateChannel(peer, channel_id);
+    if (!cs)
+      return;
+    cs->lastActivityUs = currentTimeUs_;
+
     bool chargeOpen = !inboundCharged;
     switch (cs->handshakeState) {
     case HandshakeState::IDLE:
@@ -1704,7 +1717,7 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       cs->handshakeState = HandshakeState::ACCEPT_SENT;
       cs->lastHandshakeAttemptUs = currentTimeUs_;
       initChannelBucket(*cs, peerRate, peerBurst);
-      applyPeerFlowInit();
+      applyPeerFlowInit(*cs);
       emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
       promoteToEstablished(peer, channel_id, *cs);
       return;
@@ -1740,7 +1753,7 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     cs->handshakeState = HandshakeState::ACCEPT_SENT;
     cs->lastHandshakeAttemptUs = currentTimeUs_;
     initChannelBucket(*cs, peerRate, peerBurst);
-    applyPeerFlowInit();
+    applyPeerFlowInit(*cs);
     wireHandler(peer, channel_id, *cs, std::move(handler));
     if (cs->handshakeState == HandshakeState::CLOSED)
       return;
@@ -1749,30 +1762,24 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     return;
   }
 
-  case HS_ACCEPT: {
-    if (cs->handshakeState != HandshakeState::OPEN_SENT) {
-      LOGDEBUG << "drop: ACCEPT in unexpected state"
-               << VAR(static_cast<int>(cs->handshakeState));
-      return;
-    }
-    // Unambiguous initial RTT sample when no OPEN retry occurred.
-    if (cs->hasFirstHandshakeSent && cs->handshakeRetries == 0 &&
-        currentTimeUs_ >= cs->firstHandshakeSentUs) {
-      updateRtt(*cs, currentTimeUs_ - cs->firstHandshakeSentUs,
-                /*ackDelayUs=*/0);
-    }
-    cs->nonceRemote = nonce;
-    cs->sessionToken = deriveSessionToken(cs->nonceLocal, cs->nonceRemote);
-    initChannelBucket(*cs, peerRate, peerBurst);
-    applyPeerFlowInit();
-    promoteToEstablished(peer, channel_id, *cs);
+  // kind == HS_ACCEPT
+  ChannelState* cs = findChannel(peer, channel_id);
+  if (!cs || cs->handshakeState != HandshakeState::OPEN_SENT) {
+    LOGDEBUG << "drop: ACCEPT in unexpected state" << VAR(channel_id);
     return;
   }
-
-  default:
-    LOGDEBUG << "drop: unknown handshake kind" << VAR(kind);
-    break;
+  cs->lastActivityUs = currentTimeUs_;
+  // Unambiguous initial RTT sample when no OPEN retry occurred.
+  if (cs->hasFirstHandshakeSent && cs->handshakeRetries == 0 &&
+      currentTimeUs_ >= cs->firstHandshakeSentUs) {
+    updateRtt(*cs, currentTimeUs_ - cs->firstHandshakeSentUs,
+              /*ackDelayUs=*/0);
   }
+  cs->nonceRemote = nonce;
+  cs->sessionToken = deriveSessionToken(cs->nonceLocal, cs->nonceRemote);
+  initChannelBucket(*cs, peerRate, peerBurst);
+  applyPeerFlowInit(*cs);
+  promoteToEstablished(peer, channel_id, *cs);
 }
 
 void Rudp::promoteToEstablished(const SockAddr& peer, uint32_t channel_id,

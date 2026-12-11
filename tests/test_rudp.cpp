@@ -4346,4 +4346,44 @@ BOOST_AUTO_TEST_CASE(TestRudpClosedObserverGetsFinalMetrics) {
   BOOST_TEST(bobSeen.size() == 2u);
 }
 
+// Regression: unsolicited HS_ACCEPT and unknown handshake kinds must not
+// allocate zombie IDLE channels or exhaust maxChannelsPerPeer.
+BOOST_AUTO_TEST_CASE(TestRudpUnsolicitedAcceptAndUnknownKindDoNotAllocate) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.maxChannelsPerPeer = 1;
+  cfg.rngSeed = 0xAA01;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+  const SockAddr aA = makeAddr(40900);
+  uint64_t now = 1000;
+  bob.tick(now);
+
+  auto sendRawHs = [&](uint32_t cid, uint8_t kind) {
+    minx::Bytes body;
+    body.resize(body.max_size());
+    minx::Buffer fb(body);
+    fb.put<uint32_t>(cid);
+    fb.put<uint8_t>(kind);
+    fb.put<uint64_t>(0x123456789ABCDEF0ULL);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(2 * 1024 * 1024);
+    fb.put<uint16_t>(1024);
+    body.resize(fb.getSize());
+    appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+    bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  };
+
+  sendRawHs(77, Rudp::HS_ACCEPT);
+  sendRawHs(88, 99); // unknown kind
+  BOOST_TEST(bob.channelCount(aA) == 0u);
+  BOOST_TEST(!bob.metricsFor(aA, 77).has_value());
+  BOOST_TEST(!bob.metricsFor(aA, 88).has_value());
+
+  // Channel slot must still be free for legitimate registration.
+  BOOST_TEST(bobL.registerChannel(bob, aA, 77) != nullptr);
+  BOOST_TEST(bob.channelCount(aA) == 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
