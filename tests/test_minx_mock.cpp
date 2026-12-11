@@ -920,4 +920,76 @@ BOOST_AUTO_TEST_CASE(TestOnReceivePacketThrowClearsSlotBusy) {
   srv.closeSocket(true);
 }
 
+// Regression (Fable #7): doSocketSend() invoked by an in-flight handler during
+// closeSocket() must return immediately via the pre-lock socketClosing_ check
+// rather than stalling 3s per send (or re-locking socketStateMutex_ on the
+// closeSocket(true) polling thread).
+BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
+  std::atomic<bool> handlerEntered{false};
+  std::atomic<bool> allowSend{false};
+  std::atomic<int> sendsAttempted{0};
+
+  MinxMockListener srvListener;
+  minx::Minx srv(&srvListener, minx::MinxConfig{.trustLoopback = true});
+  minx::SockAddr dummyDst(boost::asio::ip::make_address("127.0.0.1"), 9);
+  srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
+                                  const minx::Bytes&) {
+    handlerEntered.store(true, std::memory_order_release);
+    while (!allowSend.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // 3 sends while closeSocket() holds socketStateMutex_ and socketClosing_==true.
+    // Without the pre-lock check, this stalls 3 * 3s = 9s!
+    for (int i = 0; i < 3; ++i) {
+      srv.sendApplication(dummyDst, {(char)i}, 0x05);
+      ++sendsAttempted;
+    }
+  };
+
+  minx::IOContext netio, taskio;
+  uint16_t port =
+    srv.openSocket(boost::asio::ip::make_address("127.0.0.1"), 0, netio, taskio);
+  BOOST_REQUIRE(port > 0);
+  std::thread netT([&]() { minx::runIOContext(netio); });
+  std::thread taskT([&]() { minx::runIOContext(taskio); });
+
+  boost::asio::io_context clientIo;
+  boost::asio::ip::udp::socket raw(
+    clientIo, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 0));
+  minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), port);
+  const std::array<uint8_t, 2> pkt{0x05, 0x33};
+  raw.send_to(boost::asio::buffer(pkt), dst);
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!handlerEntered.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  BOOST_REQUIRE(handlerEntered.load());
+
+  // Release the handler's sends slightly after closeSocket() enters and sets
+  // socketClosing_ = true while holding exclusive socketStateMutex_.
+  std::thread releaser([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    allowSend.store(true, std::memory_order_release);
+  });
+
+  const auto t0 = std::chrono::steady_clock::now();
+  srv.closeSocket(/*shouldPoll=*/false);
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+
+  releaser.join();
+  netio.stop();
+  taskio.stop();
+  netT.join();
+  taskT.join();
+
+  BOOST_TEST(sendsAttempted.load() == 3);
+  BOOST_TEST(elapsedMs < 1500,
+             "closeSocket stalled while handler sent during shutdown: "
+               << elapsedMs << "ms");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

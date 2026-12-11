@@ -838,6 +838,15 @@ void Minx::releaseSendBuffer(std::shared_ptr<minx::Buffer> buf) {
 
 void Minx::doSocketSend(const SockAddr& addr,
                         const std::shared_ptr<minx::Buffer>& buf) {
+  // Fast-path drop during closeSocket(): closeSocket() holds exclusive
+  // socketStateMutex_ across the entire socketClosing_ == true window, so
+  // checking before locking avoids 3s stalls in in-flight handlers and avoids
+  // re-locking socketStateMutex_ on the closeSocket(true) polling thread.
+  // The 3s try_lock_for below remains as the fallback for the narrow race
+  // where a handler passed this check right before closeSocket() set the flag.
+  if (socketClosing_) {
+    return;
+  }
   // In case sends are invoked from within handlers and we are closing
   // the socket, this lock could deadlock. If we can't get the lock
   // in 3s, then we just drop the packet as the socket is closing.
