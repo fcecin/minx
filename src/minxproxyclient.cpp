@@ -47,12 +47,13 @@ bool MinxProxyClient::connect(const tcp::endpoint& proxyEp) {
   boost::system::error_code ndec;
   socket_.set_option(tcp::no_delay(true), ndec);
 
-  connected_ = true;
+  const uint64_t gen = connGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+  connected_.store(true, std::memory_order_release);
   workGuard_ = std::make_unique<
     asio::executor_work_guard<asio::io_context::executor_type>>(
     io_.get_executor());
 
-  startRead();
+  startRead(gen);
   ioThread_ = std::thread([this]() { runIOContext(io_); });
 
   LOGDEBUG << "connected to proxy" << VAR(proxyEp);
@@ -60,27 +61,43 @@ bool MinxProxyClient::connect(const tcp::endpoint& proxyEp) {
 }
 
 void MinxProxyClient::disconnect() {
-  connected_ = false;
   stopIoThread();
+  connected_.store(false, std::memory_order_release);
   LOGDEBUG << "disconnected";
 }
 
-// WONTFIX: intentionally uses simple io_.stop() + join() + io_.restart()
-// rather than posting a socket-closing drain lambda onto io_, which is fragile
-// across callback-initiated disconnect() -> reconnect() cycles on a reusable
-// io_context.
+// Intentionally uses simple io_.stop() + join() + socket close + io_.poll()
+// drain + io_.restart() (guarded by connGen_) rather than posting a
+// socket-closing drain lambda onto io_, which is fragile across
+// callback-initiated disconnect() -> reconnect() cycles.
 void MinxProxyClient::stopIoThread() {
-  if (workGuard_) {
-    workGuard_->reset();
-    workGuard_.reset();
-  }
+  connGen_.fetch_add(1, std::memory_order_acq_rel);
   io_.stop();
   if (ioThread_.joinable() && ioThread_.get_id() != std::this_thread::get_id())
     ioThread_.join();
-  boost::system::error_code ec;
-  socket_.shutdown(tcp::socket::shutdown_both, ec);
-  socket_.close(ec);
-  if (!ioThread_.joinable()) io_.restart();
+  if (!ioThread_.joinable()) {
+    // Exclusively owned by the non-IO thread once ioThread_ has exited:
+    // release workGuard_, close socket_, and drain any queued completion
+    // handlers (including partially completed composed asio::async_read ops)
+    // while socket_ is closed and connGen_ has already advanced.
+    if (workGuard_) {
+      workGuard_->reset();
+      workGuard_.reset();
+    }
+    boost::system::error_code ec;
+    socket_.shutdown(tcp::socket::shutdown_both, ec);
+    socket_.close(ec);
+    io_.restart();
+    io_.poll();
+    io_.restart();
+  } else {
+    // Called from inside a listener callback on ioThread_: io_.stop() will
+    // exit io_.run() as soon as this handler returns; close socket_ now and
+    // leave workGuard_/join/poll cleanup to the app thread.
+    boost::system::error_code ec;
+    socket_.shutdown(tcp::socket::shutdown_both, ec);
+    socket_.close(ec);
+  }
 }
 
 // =============================================================================
@@ -241,18 +258,21 @@ void MinxProxyClient::sendRaw(const std::vector<uint8_t>& data) {
   }
 }
 
-void MinxProxyClient::startRead() {
+void MinxProxyClient::startRead(uint64_t gen) {
   asio::async_read(socket_, asio::buffer(headerBuf_, 2),
-                   [this](boost::system::error_code ec, size_t bytes) {
-                     onReadHeader(ec, bytes);
+                   [this, gen](boost::system::error_code ec, size_t bytes) {
+                     onReadHeader(gen, ec, bytes);
                    });
 }
 
-void MinxProxyClient::onReadHeader(boost::system::error_code ec, size_t) {
+void MinxProxyClient::onReadHeader(uint64_t gen, boost::system::error_code ec,
+                                   size_t) {
+  if (gen != connGen_.load(std::memory_order_acquire))
+    return;
   if (ec) {
     if (ec != asio::error::operation_aborted) {
       LOGDEBUG << "read header error" << SVAR(ec);
-      connected_ = false;
+      connected_.store(false, std::memory_order_release);
     }
     return;
   }
@@ -260,31 +280,42 @@ void MinxProxyClient::onReadHeader(boost::system::error_code ec, size_t) {
   uint16_t len = (static_cast<uint16_t>(headerBuf_[0]) << 8) |
                  static_cast<uint16_t>(headerBuf_[1]);
   if (len == 0) {
-    startRead();
+    startRead(gen);
     return;
   }
 
   auto buf = std::make_shared<std::vector<uint8_t>>(len);
   asio::async_read(
     socket_, asio::buffer(*buf),
-    [this, buf, len](boost::system::error_code ec, size_t bytes) {
-      onReadBody(ec, bytes, len);
-      if (!ec)
-        dispatchMessage(buf->data(), buf->size());
+    [this, gen, buf](boost::system::error_code ec, size_t) {
+      onReadBody(gen, ec, *buf);
     });
 }
 
-void MinxProxyClient::onReadBody(boost::system::error_code ec, size_t /*bytes*/,
-                                 uint16_t /*len*/) {
+void MinxProxyClient::onReadBody(uint64_t gen, boost::system::error_code ec,
+                                 const std::vector<uint8_t>& buf) {
+  if (gen != connGen_.load(std::memory_order_acquire))
+    return;
   if (ec) {
     if (ec != asio::error::operation_aborted) {
       LOGDEBUG << "read body error" << SVAR(ec);
-      connected_ = false;
+      connected_.store(false, std::memory_order_release);
     }
     return;
   }
-  // Dispatch happens in the lambda that called us. Continue reading.
-  startRead();
+  try {
+    dispatchMessage(buf.data(), buf.size());
+  } catch (...) {
+    if (gen == connGen_.load(std::memory_order_acquire) &&
+        connected_.load(std::memory_order_acquire)) {
+      startRead(gen);
+    }
+    throw;
+  }
+  if (gen == connGen_.load(std::memory_order_acquire) &&
+      connected_.load(std::memory_order_acquire)) {
+    startRead(gen);
+  }
 }
 
 void MinxProxyClient::dispatchMessage(const uint8_t* data, size_t len) {

@@ -104,9 +104,10 @@ private:
   // -- TCP framing --
   void sendRaw(const std::vector<uint8_t>& data);
   void stopIoThread();
-  void startRead();
-  void onReadHeader(boost::system::error_code ec, size_t bytes);
-  void onReadBody(boost::system::error_code ec, size_t bytes, uint16_t len);
+  void startRead(uint64_t gen);
+  void onReadHeader(uint64_t gen, boost::system::error_code ec, size_t bytes);
+  void onReadBody(uint64_t gen, boost::system::error_code ec,
+                  const std::vector<uint8_t>& buf);
   void dispatchMessage(const uint8_t* data, size_t len);
 
   // -- Serialization helpers --
@@ -118,6 +119,7 @@ private:
   MinxListener* listener_;
   bool useDataset_;
   std::atomic<bool> connected_{false};
+  std::atomic<uint64_t> connGen_{0};
 
   // IO
   boost::asio::io_context io_;

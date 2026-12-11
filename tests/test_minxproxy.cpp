@@ -1928,4 +1928,153 @@ BOOST_AUTO_TEST_CASE(TestProxyClientReconnectAfterCallbackDisconnect) {
   proxy.stop();
 }
 
+// Regression (Scan #2 L2): reconnecting a MinxProxyClient after (1) a
+// back-to-back multi-frame burst where a callback disconnects on frame 1, or
+// (2) a partial 1-byte TCP header followed by disconnect() from the app thread
+// must never leak stale completions or composed async_read continuations onto
+// the new connection's socket/headerBuf_.
+BOOST_AUTO_TEST_CASE(TestProxyClientReconnectNoStaleReadOrPartialOpLeak) {
+  asio::io_context io;
+  tcp::acceptor acceptor(
+    io, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  const auto ep = acceptor.local_endpoint();
+
+  auto makeMsgFrame = [](uint64_t tag, char fillByte) {
+    std::vector<uint8_t> body(1 + minx::MinxMessage::SIZE + 4, 0);
+    body[0] = minx::MINX_MESSAGE;
+    body[1] = 0; // version
+    uint64_t beTag = boost::endian::native_to_big(tag);
+    std::memcpy(&body[2], &beTag, 8);  // gpassword
+    std::memcpy(&body[10], &beTag, 8); // spassword
+    std::memset(&body[18], fillByte, 4);
+    std::vector<uint8_t> framed;
+    framed.push_back(static_cast<uint8_t>((body.size() >> 8) & 0xFF));
+    framed.push_back(static_cast<uint8_t>(body.size() & 0xFF));
+    framed.insert(framed.end(), body.begin(), body.end());
+    return framed;
+  };
+
+  std::mutex recMu;
+  std::vector<uint64_t> receivedTags;
+  std::atomic<bool> disconnectInCallback{false};
+
+  MinxMockListener listener;
+  minx::MinxProxyClient client(&listener, /*useDataset=*/false);
+  listener.onMessage = [&](const minx::SockAddr&, const minx::MinxMessage& m) {
+    {
+      std::lock_guard lock(recMu);
+      receivedTags.push_back(m.gpassword);
+    }
+    if (disconnectInCallback.exchange(false, std::memory_order_acq_rel)) {
+      client.disconnect();
+    }
+  };
+
+  // Part 1: 15 rounds of back-to-back 2-frame bursts where callback disconnects
+  // on frame 1, followed immediately by reconnect and receiving frame 3.
+  for (uint64_t round = 1; round <= 15; ++round) {
+    {
+      std::lock_guard lock(recMu);
+      receivedTags.clear();
+    }
+    disconnectInCallback.store(true, std::memory_order_release);
+
+    BOOST_REQUIRE(client.connect(ep));
+    tcp::socket s1(io);
+    acceptor.accept(s1);
+
+    // Coalesce frame 1 + frame 2 into a single TCP write so frame 2 is already
+    // sitting in the kernel receive buffer when frame 1's callback runs!
+    auto f1 = makeMsgFrame(round * 100 + 1, 'A');
+    auto f2 = makeMsgFrame(round * 100 + 2, 'B');
+    std::vector<uint8_t> both = f1;
+    both.insert(both.end(), f2.begin(), f2.end());
+    asio::write(s1, asio::buffer(both));
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (client.isConnected() &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    BOOST_REQUIRE(!client.isConnected());
+    s1.close();
+
+    // Immediately reconnect and send frame 3 on the new socket.
+    BOOST_REQUIRE(client.connect(ep));
+    tcp::socket s2(io);
+    acceptor.accept(s2);
+    auto f3 = makeMsgFrame(round * 100 + 3, 'C');
+    asio::write(s2, asio::buffer(f3));
+
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard lock(recMu);
+        if (receivedTags.size() >= 2 && receivedTags.back() == round * 100 + 3)
+          break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    {
+      std::lock_guard lock(recMu);
+      // Must have received ONLY frame 1 (conn 1) and frame 3 (conn 2) — NEVER
+      // frame 2 leaking from conn 1 or corrupted framing on conn 2!
+      BOOST_REQUIRE_EQUAL(receivedTags.size(), 2u);
+      BOOST_TEST(receivedTags[0] == round * 100 + 1);
+      BOOST_TEST(receivedTags[1] == round * 100 + 3);
+    }
+    BOOST_TEST(client.isConnected());
+    client.disconnect();
+    s2.close();
+  }
+
+  // Part 2: partial 1-byte TCP header in flight when app calls disconnect(),
+  // then immediate reconnect — verifies no composed async_read continuation
+  // steals a byte from connection #2's socket.
+  for (uint64_t round = 1; round <= 10; ++round) {
+    {
+      std::lock_guard lock(recMu);
+      receivedTags.clear();
+    }
+    BOOST_REQUIRE(client.connect(ep));
+    tcp::socket s1(io);
+    acceptor.accept(s1);
+
+    // Send just 1 byte of the 2-byte length header so asio::async_read's
+    // composed read_op reads 1 byte and waits for the 2nd byte!
+    const uint8_t oneByte[1] = {0x00};
+    asio::write(s1, asio::buffer(oneByte, 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    client.disconnect();
+    s1.close();
+
+    // Reconnect and send a clean frame — must arrive completely uncorrupted!
+    BOOST_REQUIRE(client.connect(ep));
+    tcp::socket s2(io);
+    acceptor.accept(s2);
+    const uint64_t expectedTag = 9000 + round;
+    auto f = makeMsgFrame(expectedTag, 'Z');
+    asio::write(s2, asio::buffer(f));
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        std::lock_guard lock(recMu);
+        if (!receivedTags.empty())
+          break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+      std::lock_guard lock(recMu);
+      BOOST_REQUIRE_EQUAL(receivedTags.size(), 1u);
+      BOOST_TEST(receivedTags[0] == expectedTag);
+    }
+    client.disconnect();
+    s2.close();
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
