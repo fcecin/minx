@@ -259,9 +259,12 @@ struct Listener {
   - a FRESH inbound `HS_OPEN` (no existing channel state for the
     tuple), and
   - a peer-restart: an HS_OPEN on an existing channel carrying a
-    NEW nonce. The old session is torn down first (firing the old
-    handler's `onClosed(PEER_RESTART)`); then `onAccept` is re-run
-    to decide whether to accept the fresh logical session.
+    NEW nonce followed by a return-routable CHANNEL packet carrying
+    the newly derived `session_token` (so off-path spoofed HS_OPENs
+    cannot reset a live channel). The old session is torn down first
+    (firing the old handler's `onClosed(PEER_RESTART)`); then
+    `onAccept` is re-run to decide whether to accept the fresh
+    logical session.
 
   Does NOT fire on duplicate / retransmitted HS_OPEN (ACCEPT is
   just re-emitted idempotently), or on simultaneous-open where the

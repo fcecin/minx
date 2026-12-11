@@ -1684,6 +1684,39 @@ BOOST_AUTO_TEST_CASE(TestRudpAcceptAllowsAndOpens) {
 // helpers defined later in the file.
 // ---------------------------------------------------------------------------
 
+// Helper: extract session_token from the most recently queued HS_ACCEPT packet
+// and deliver a minimal confirm CHANNEL packet to `receiver`, returning the
+// confirm packet's full wire size (including stdext key and CRC).
+static size_t confirmRestartFromQueuedAccept(FakeWire& wire, Rudp& receiver,
+                                             const SockAddr& senderAddr,
+                                             uint32_t cid, uint64_t now) {
+  BOOST_REQUIRE(!wire.queue.empty());
+  const Bytes& acceptRaw = wire.queue.back().bytes;
+  // HS_ACCEPT wire = key(8) + cid(4) + kind(1) + nonce(8) + rate(4) + burst(4)
+  //                + init_max_data(4) + init_rwnd_msgs(2) + session_token(8) + crc(4)
+  BOOST_REQUIRE_GE(acceptRaw.size(), 8u + 35u + 4u);
+  minx::ConstBuffer ab(acceptRaw);
+  ab.setReadPos(8u + 4u + 1u + 8u + 4u + 4u + 4u + 2u);
+  const uint64_t token = ab.get<uint64_t>();
+  wire.queue.pop_back();
+
+  minx::Bytes chBody;
+  chBody.resize(chBody.max_size());
+  minx::Buffer cb(chBody);
+  cb.put<uint32_t>(cid);
+  cb.put<uint64_t>(token);
+  cb.put<uint32_t>(1u);                   // pkt_num
+  cb.put<uint8_t>(0u);                    // flags (no ACK, non-ack-eliciting)
+  cb.put<uint64_t>(2ULL * 1024 * 1024);   // max_data_bytes
+  cb.put<uint16_t>(1024u);                // rwnd_msgs
+  cb.put<uint32_t>(0u);                   // solid_ack
+  cb.put<uint8_t>(0u);                    // reliable_count
+  chBody.resize(cb.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_CHANNEL, chBody);
+  receiver.onPacket(senderAddr, Rudp::KEY_V1_CHANNEL, chBody, now);
+  return chBody.size() + MinxStdExtensions::KEY_SIZE;
+}
+
 BOOST_AUTO_TEST_CASE(TestRudpPeerRestartFiresFullTriad) {
   minx::RudpConfig cfg;
   cfg.baseTickInterval = std::chrono::microseconds::zero();
@@ -1737,6 +1770,9 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartFiresFullTriad) {
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
 
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  // Unconfirmed HS_OPEN alone must not tear down the live channel yet.
+  BOOST_REQUIRE(events.empty());
+  confirmRestartFromQueuedAccept(wire, bob, aA, 3, now);
 
   // Expected order: destroyed (old session) → accept (new) → opened (new).
   BOOST_REQUIRE_EQUAL(events.size(), 3u);
@@ -3182,6 +3218,7 @@ BOOST_AUTO_TEST_CASE(TestRudpLifecycleHookPeerRestart) {
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  confirmRestartFromQueuedAccept(wire, bob, aA, 19, now);
 
   // Old session: closed with PEER_RESTART. New session: opened.
   BOOST_REQUIRE_EQUAL(bobL.closedCount(), 1u);
@@ -3233,11 +3270,13 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartCountsTheOpenOnce) {
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  const size_t confirmWire =
+    confirmRestartFromQueuedAccept(wire, bob, aA, 19, now);
 
   BOOST_REQUIRE_EQUAL(finals.size(), 1u);
   BOOST_TEST(finals[0].bytesReceived == before);
   BOOST_TEST(bob.metricsFor(aA, 19)->bytesReceived ==
-             body.size() + MinxStdExtensions::KEY_SIZE);
+             body.size() + MinxStdExtensions::KEY_SIZE + confirmWire);
 }
 
 // ---------------------------------------------------------------------------
@@ -3362,6 +3401,8 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsResetOnPeerRestart) {
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  const size_t confirmWire =
+    confirmRestartFromQueuedAccept(wire, bob, aA, 21, now);
 
   auto m2 = bob.metricsFor(aA, 21);
   BOOST_REQUIRE(m2.has_value());
@@ -3373,7 +3414,7 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsResetOnPeerRestart) {
   static constexpr size_t HS_OPEN_BODY_SIZE = 4 + 1 + 8 + 4 + 4 + 4 + 2;
   static constexpr size_t HS_OPEN_WIRE_SIZE =
     HS_OPEN_BODY_SIZE + MinxStdExtensions::KEY_SIZE + Rudp::CRC_SIZE;
-  BOOST_TEST(m2->bytesReceived == HS_OPEN_WIRE_SIZE);
+  BOOST_TEST(m2->bytesReceived == HS_OPEN_WIRE_SIZE + confirmWire);
   // bytesSent was reset and then bumped by the ACCEPT bob just emitted.
   BOOST_TEST(m2->bytesSent > 0u);
   BOOST_TEST(m2->bytesSent < m1->bytesSent);
@@ -4384,6 +4425,106 @@ BOOST_AUTO_TEST_CASE(TestRudpUnsolicitedAcceptAndUnknownKindDoNotAllocate) {
   // Channel slot must still be free for legitimate registration.
   BOOST_TEST(bobL.registerChannel(bob, aA, 77) != nullptr);
   BOOST_TEST(bob.channelCount(aA) == 1u);
+}
+
+// Regression (Proto Fix 1): an off-path spoofed HS_ACCEPT carrying a forged
+// session_token must be dropped so it cannot hijack the handshake or cause
+// false FORGED_SESSION_TOKEN_CHANNEL bans when the real peer responds.
+BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsAcceptIsDroppedAndDoesNotBreakHandshake) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0xAA10;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA11;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+  const SockAddr aA = makeAddr(40910), bA = makeAddr(40911);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 1000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.push(alice, bA, 5, B("secret"), true));
+  alice.flush();
+  BOOST_REQUIRE(!alice.isEstablished(bA, 5));
+
+  // Off-path attacker spoofs HS_ACCEPT with random nonce & wrong session_token.
+  minx::Bytes spoof;
+  spoof.resize(spoof.max_size());
+  minx::Buffer sb(spoof);
+  sb.put<uint32_t>(5);
+  sb.put<uint8_t>(Rudp::HS_ACCEPT);
+  sb.put<uint64_t>(0xBAD0C0FFEE000001ULL);
+  sb.put<uint32_t>(0xFFFFFFFFu);
+  sb.put<uint32_t>(0xFFFFFFFFu);
+  sb.put<uint32_t>(2 * 1024 * 1024);
+  sb.put<uint16_t>(1024);
+  sb.put<uint64_t>(0x1111222233334444ULL); // wrong session_token
+  spoof.resize(sb.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, spoof);
+  alice.onPacket(bA, Rudp::KEY_V1_HANDSHAKE, spoof, now);
+
+  BOOST_TEST(!alice.isEstablished(bA, 5));
+
+  // Now deliver the real HS_OPEN -> HS_ACCEPT -> data exchange.
+  wire.deliverAll(now);
+  BOOST_TEST(alice.isEstablished(bA, 5));
+  BOOST_TEST(bob.isEstablished(aA, 5));
+  BOOST_TEST(aliceL.abuses.empty());
+  BOOST_TEST(bobL.abuses.empty());
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("secret"));
+}
+
+// Regression (Proto Fix 1): an off-path spoofed HS_OPEN with a fresh nonce
+// must not tear down an established channel without return-routability proof.
+BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsOpenDoesNotKillEstablishedChannel) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0xAA20;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA21;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+  const SockAddr aA = makeAddr(40920), bA = makeAddr(40921);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 1000;
+  BOOST_REQUIRE(aliceL.push(alice, bA, 6, B("before"), true));
+  alice.tick(now);
+  wire.deliverAll(now);
+  BOOST_REQUIRE(bob.isEstablished(aA, 6));
+  const uint64_t origToken = bob.sessionToken(aA, 6);
+
+  // Off-path attacker injects a spoofed fresh-nonce HS_OPEN.
+  minx::Bytes spoof;
+  spoof.resize(spoof.max_size());
+  minx::Buffer sb(spoof);
+  sb.put<uint32_t>(6);
+  sb.put<uint8_t>(Rudp::HS_OPEN);
+  sb.put<uint64_t>(0xDEAD0000BEEF0001ULL);
+  sb.put<uint32_t>(0xFFFFFFFFu);
+  sb.put<uint32_t>(0xFFFFFFFFu);
+  sb.put<uint32_t>(2 * 1024 * 1024);
+  sb.put<uint16_t>(1024);
+  spoof.resize(sb.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, spoof);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, spoof, now);
+  // Drop bob's reply HS_ACCEPT (off-path attacker cannot see it).
+  wire.queue.clear();
+
+  // Original channel is completely untouched and still delivers messages.
+  BOOST_TEST(bob.isEstablished(aA, 6));
+  BOOST_TEST(bob.sessionToken(aA, 6) == origToken);
+  BOOST_TEST(bobL.closedCount() == 0u);
+
+  BOOST_REQUIRE(alice.push(bA, 6, B("after"), true));
+  alice.flush();
+  wire.deliverAll(now);
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 2u);
+  BOOST_TEST(bobL.received[1].data == B("after"));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -575,6 +575,21 @@ private:
     bool handlerEstablished = false;
     CloseReason closeReason = CloseReason::APPLICATION;
 
+    // Pending peer-restart handshake awaiting return-routability confirmation
+    // via a CHANNEL packet carrying the newly derived session_token.
+    struct PendingRestart {
+      uint64_t nonceRemote = 0;
+      uint64_t nonceLocal = 0;
+      uint64_t sessionToken = 0;
+      uint32_t peerRate = 0;
+      uint32_t peerBurst = 0;
+      uint32_t peerInitMaxData = 0;
+      uint16_t peerInitRwndMsgs = 0;
+      size_t openWireBytes = 0;
+      size_t acceptWireBytes = 0;
+    };
+    std::optional<PendingRestart> pendingRestart;
+
     // Graceful "drain then close" state
     bool closeOnDrain = false;
     CloseReason closeOnDrainReason = CloseReason::APPLICATION;
@@ -597,10 +612,15 @@ private:
   void handleHandshakePacket(const SockAddr& peer,
                              std::span<const uint8_t> body, size_t wireBytes,
                              bool inboundCharged);
-  void handleChannelPacket(const SockAddr& peer, std::span<const uint8_t> body);
+  void handleChannelPacket(const SockAddr& peer, std::span<const uint8_t> body,
+                           size_t wireBytes, bool inboundCharged);
 
   void emitHandshake(const SockAddr& peer, uint32_t channel_id,
                      ChannelState& cs, HandshakeKind kind);
+  size_t emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
+                             ChannelState& cs, HandshakeKind kind,
+                             uint64_t nonceLocal, uint64_t sessionToken,
+                             bool chargeMetrics);
   void emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
                           ChannelState& cs);
   size_t driveChannelSend(const SockAddr& peer, uint32_t channel_id,
