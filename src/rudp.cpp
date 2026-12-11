@@ -1515,8 +1515,10 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
       dropReason = CloseReason::IDLE;
     }
 
-    // Unacked data with a silent peer.
-    if (!drop && !cs->persistent && !cs->closeOnDrain && !cs->sendBuf.empty() &&
+    // Unacked data or unacked ack-eliciting probes (e.g. idle Leg 3 confirm)
+    // with a silent peer.
+    if (!drop && !cs->persistent && !cs->closeOnDrain &&
+        (!cs->sendBuf.empty() || cs->ackElicitingInFlight > 0) &&
         now_us > cs->ackWaitSinceUs &&
         (now_us - cs->ackWaitSinceUs) >= channelInactivityUs_) {
       LOGTRACE << "GC silent peer" << SVAR(peerAddr) << VAR(channel_id);
@@ -2974,6 +2976,9 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
       }
     }
     if (ackEliciting) {
+      if (cs.ackElicitingInFlight == 0 && cs.sendBuf.empty()) {
+        cs.ackWaitSinceUs = currentTimeUs_;
+      }
       ++cs.ackElicitingInFlight;
       cs.lastAckElicitingSentUs = currentTimeUs_;
     }
@@ -2997,7 +3002,9 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   }
 
   cs.hasSentAnything = true;
-  cs.lastActivityUs = currentTimeUs_;
+  if (!isProbe && !anyRetransmit) {
+    cs.lastActivityUs = currentTimeUs_;
+  }
   cs.metrics.bytesSent += wireSize;
 
   // Charge token bucket and pacer on non-ACK-only packets before invoking

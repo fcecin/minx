@@ -5996,4 +5996,70 @@ BOOST_AUTO_TEST_CASE(TestRudpThreeWayHsCloseForPendingRestartDoesNotTriggerAbuse
   BOOST_TEST(bobL.abuses.empty());
 }
 
+// Regression (Scan #2 M2): PTO probes and retransmits must not refresh
+// lastActivityUs, and unacked ack-eliciting probes (such as an idle 3-way
+// Leg 3 confirm when onAccept rejected and HS_CLOSE was lost) must reap cleanly
+// after channelInactivityTimeout instead of probing forever as a zombie.
+BOOST_AUTO_TEST_CASE(TestRudpPtoProbesDoNotDefeatIdleGcOnRejectedIdleOpen) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(50);
+  cfg.channelInactivityTimeout = std::chrono::seconds(2);
+  cfg.rngSeed = 0x4201;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x4202;
+  TestListener bobL;
+  bobL.acceptPredicate = [](const SockAddr&, uint32_t) { return false; }; // Bob rejects onAccept on Leg 3
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41271), bA = makeAddr(41272);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+
+  // Idle open (no data pushed): Alice registers channel 65.
+  auto h = aliceL.registerChannel(alice, bA, 65);
+  BOOST_REQUIRE(h != nullptr);
+  alice.flush();
+
+  // Leg 1 (HS_OPEN) -> Bob queues HS_ACCEPT.
+  wire.deliverN(1, now += 5'000);
+  // Leg 2 (HS_ACCEPT) -> Alice promotes and emits Leg 3 confirm probe.
+  wire.deliverN(1, now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 65));
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+
+  // Leg 3 -> Bob rejects onAccept() and emits HS_CLOSE -> DROP HS_CLOSE!
+  wire.deliverN(1, now += 5'000);
+  BOOST_TEST(bob.peerCount() == 0u);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  wire.clearQueue(); // HS_CLOSE lost on the wire
+
+  // Advance past channelInactivityTimeout (2s): Alice fires PTO probes during
+  // the 2s window, but must NOT reset lastActivityUs — Alice must GC with IDLE!
+  size_t probesBeforeReap = 0;
+  for (int step = 0; step < 60; ++step) {
+    now += 50'000; // 50ms steps -> 3.0s total
+    alice.tick(now);
+    probesBeforeReap += wire.queue.size();
+    wire.clearQueue();
+    if (!alice.isEstablished(bA, 65))
+      break;
+  }
+
+  BOOST_TEST(probesBeforeReap > 0u); // PTO actually fired before GC
+  BOOST_TEST(!alice.isEstablished(bA, 65));
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+  BOOST_REQUIRE(h->closed);
+  BOOST_REQUIRE(h->closedReason.has_value());
+  BOOST_TEST(static_cast<int>(*h->closedReason) ==
+             static_cast<int>(Rudp::CloseReason::IDLE));
+
+  // Verify no zombie packets after GC.
+  alice.tick(now += 1'000'000);
+  BOOST_TEST(wire.queue.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()
