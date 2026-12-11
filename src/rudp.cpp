@@ -284,7 +284,7 @@ void Rudp::refillChannelBucket(ChannelState& cs) {
   }
   cs.bucketLastRefillUs = now_us;
 
-  if (cs.bucketTokensScaled > 0) {
+  if (cs.bucketTokensScaled >= TOKEN_SCALE) {
     cs.bucketExhausted = false;
   }
 }
@@ -875,13 +875,28 @@ uint64_t Rudp::channelNextDeadlineUs(const ChannelState& cs) const {
     d = std::min(d, currentTimeUs_);
     break;
   case HandshakeState::ESTABLISHED: {
-    const uint64_t lossPto = channelLossOrPtoDeadlineUs(cs);
+    uint64_t bucketReadyUs = 0;
+    if (cs.bucketEnabled && cs.bucketExhausted && cs.bucketRateBps > 0) {
+      // Wait until at least 1 byte of token refills.
+      const uint64_t need = (cs.bucketTokensScaled < TOKEN_SCALE)
+                              ? (TOKEN_SCALE - cs.bucketTokensScaled)
+                              : 0;
+      const uint64_t waitUs =
+        (need + cs.bucketRateBps - 1) / cs.bucketRateBps;
+      bucketReadyUs = cs.bucketLastRefillUs + waitUs;
+    }
+
+    uint64_t lossPto = channelLossOrPtoDeadlineUs(cs);
+    if (lossPto != NO_DEADLINE && cs.lossTimeUs == 0 &&
+        bucketReadyUs > lossPto) {
+      lossPto = bucketReadyUs;
+    }
     d = std::min(d, lossPto);
     if (cs.ackPending) {
       d = std::min(d, cs.ackDeadlineUs);
     }
     if (cs.zwpDeadlineUs != 0) {
-      d = std::min(d, cs.zwpDeadlineUs);
+      d = std::min(d, std::max(cs.zwpDeadlineUs, bucketReadyUs));
     }
     if (cs.closeOnDrain) {
       if (cs.sendBuf.empty() && cs.pendingUnreliable.empty()) {
@@ -911,11 +926,8 @@ uint64_t Rudp::channelNextDeadlineUs(const ChannelState& cs) const {
         if (cs.nextPacingTimeUs > sendReady) {
           sendReady = cs.nextPacingTimeUs;
         }
-        if (cs.bucketEnabled && cs.bucketExhausted && cs.bucketRateBps > 0) {
-          // Wait until at least 1 byte of token refills.
-          const uint64_t waitUs =
-            (TOKEN_SCALE + cs.bucketRateBps - 1) / cs.bucketRateBps;
-          sendReady = std::max(sendReady, cs.bucketLastRefillUs + waitUs);
+        if (bucketReadyUs > sendReady) {
+          sendReady = bucketReadyUs;
         }
         d = std::min(d, sendReady);
       }
@@ -1750,6 +1762,11 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
   const uint32_t peerInitMaxData = buf.get<uint32_t>();
   const uint16_t peerInitRwndMsgs = buf.get<uint16_t>();
   const uint16_t peerMaxAckDelayUnits = buf.get<uint16_t>();
+  if (peerRate == 0 || peerBurst == 0) {
+    LOGDEBUG << "drop: zero peer rate or burst" << VAR(peerRate)
+             << VAR(peerBurst);
+    return;
+  }
 
   auto applyPeerFlowInit = [&](ChannelState& cs, uint32_t initMaxData,
                                uint16_t initRwndMsgs, uint16_t maxAckUnits) {

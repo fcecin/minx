@@ -5148,4 +5148,91 @@ BOOST_AUTO_TEST_CASE(TestRudpReentrancySafetyAndClosedGuards) {
   }
 }
 
+// Regression (H5):
+// 1) HS_OPEN / HS_ACCEPT advertising peerRate == 0 or peerBurst == 0 must be
+//    dropped without allocating a frozen zero-capacity channel.
+// 2) When the token bucket is exhausted and a PTO is overdue, nextDeadlineUs()
+//    must return > now (clamped to bucket refill time) rather than spinning at <= now.
+BOOST_AUTO_TEST_CASE(TestRudpZeroBucketParamsRejectedAndExhaustedPtoDeadlineClamped) {
+  // Part 1: reject HS_OPEN with peerRate==0 or peerBurst==0.
+  {
+    minx::RudpConfig cfg;
+    cfg.rngSeed = 0xAA90;
+    TestListener bobL;
+    Rudp bob(&bobL, cfg);
+    const SockAddr aA = makeAddr(40990);
+    bob.tick(1000);
+
+    auto makeHsOpen = [](uint32_t cid, uint32_t rate, uint32_t burst) {
+      Bytes pkt;
+      pkt.resize(pkt.max_size());
+      minx::Buffer buf(pkt);
+      buf.put<uint64_t>(Rudp::KEY_V1_HANDSHAKE);
+      buf.put<uint32_t>(cid);
+      buf.put<uint8_t>(static_cast<uint8_t>(Rudp::HS_OPEN));
+      buf.put<uint64_t>(0x123456789ABCDEF0ULL); // nonce
+      buf.put<uint32_t>(rate);
+      buf.put<uint32_t>(burst);
+      buf.put<uint32_t>(65536); // initMaxData
+      buf.put<uint16_t>(128);   // initRwndMsgs
+      buf.put<uint16_t>(1563);  // maxAckDelayUnits
+      pkt.resize(buf.getSize());
+      const uint32_t crc = ::crc32c_value(
+        reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size());
+      const size_t oldSz = pkt.size();
+      pkt.resize(oldSz + Rudp::CRC_SIZE);
+      minx::Buffer tail(pkt);
+      tail.setWritePos(oldSz);
+      tail.put<uint32_t>(crc);
+      return Bytes(pkt.begin() + 8, pkt.end());
+    };
+
+    bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, makeHsOpen(30, 0, 4096), 1000);
+    bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, makeHsOpen(31, 4096, 0), 1000);
+    BOOST_CHECK_EQUAL(bob.channelCount(aA), 0u);
+    BOOST_CHECK_EQUAL(bobL.acceptCalls.size(), 0u);
+  }
+
+  // Part 2: exhausted token bucket with overdue PTO must not return nextDeadlineUs() <= now.
+  {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::seconds(5);
+    cfg.perChannelBytesPerSecond = 1; // 1 byte/sec -> 1,000,000 us per byte refill
+    cfg.perChannelBurstBytes = 50;    // tiny burst -> first packet exhausts bucket
+    cfg.rngSeed = 0xAA91;
+    TestListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0xAA92;
+    TestListener bobL;
+    Rudp bob(&bobL, cfg);
+
+    const SockAddr aA = makeAddr(40991), bA = makeAddr(40992);
+    FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+    uint64_t now = 10'000;
+    alice.tick(now);
+    bob.tick(now);
+    BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 32) != nullptr);
+    alice.flush();
+    wire.deliverAll(now += 5'000);
+    BOOST_REQUIRE(alice.isEstablished(bA, 32));
+
+    // Send a 100-byte reliable message -> exhausts 50-byte bucket; drop it on the wire!
+    now = 50'000;
+    alice.tick(now);
+    BOOST_REQUIRE(alice.push(bA, 32, Bytes(100, 'B'), true));
+    alice.flush();
+    BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+    wire.queue.clear(); // drop packet so PTO becomes due at ~250ms while bucket refills at +1s
+
+    // Advance past PTO (400ms after send) but BEFORE bucket refills (1,000ms after send).
+    now = 450'000;
+    alice.tick(now);
+    BOOST_TEST(wire.queue.empty()); // bucket still exhausted -> PTO deferred
+    BOOST_TEST(alice.nextDeadlineUs() > now,
+               "Exhausted bucket must clamp overdue PTO deadline strictly into the future (got "
+                 << alice.nextDeadlineUs() << " <= " << now << ")");
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
