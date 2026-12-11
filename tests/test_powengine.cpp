@@ -53,4 +53,21 @@ BOOST_AUTO_TEST_CASE(TestDestroyQueuedPoWEngineDoesNotCrash) {
   BOOST_TEST(m.getPoWEngine(k2) == nullptr);
 }
 
+// Regression: initialize() failure must preserve error_message_ (not wipe it in
+// cleanup()), and RandomXVMReleaser must be non-copyable/non-movable.
+BOOST_AUTO_TEST_CASE(TestInitializeErrorPreservesMessageAndReleaserNonCopyable) {
+  static_assert(!std::is_copy_constructible_v<RandomXVMReleaser>);
+  static_assert(!std::is_copy_assignable_v<RandomXVMReleaser>);
+  static_assert(!std::is_move_constructible_v<RandomXVMReleaser>);
+  static_assert(!std::is_move_assignable_v<RandomXVMReleaser>);
+
+  std::array<uint8_t, 32> key{};
+  key[0] = 0x99;
+  PoWEngine engine(std::span<const uint8_t>(key), /*full_mem=*/false);
+  engine.stop();
+  BOOST_TEST(engine.initialize(1) == false);
+  BOOST_TEST(engine.hasError() == true);
+  BOOST_TEST(!engine.getErrorMessage().empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

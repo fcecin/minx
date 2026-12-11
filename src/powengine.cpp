@@ -42,11 +42,11 @@ PoWEngine::PoWEngine(std::span<const uint8_t> key, bool full_mem, int vmsToKeep)
     : is_full_mem_(full_mem), key_(key.begin(), key.end()) {
   vmsToKeep_ = vmsToKeep;
   if (vmsToKeep_ < 1) {
-    vmsToKeep_ = std::thread::hardware_concurrency() * 2;
+    vmsToKeep_ = std::max(1u, std::thread::hardware_concurrency()) * 2;
   }
   if (!key_.empty()) {
     size_t len = std::min(key_.size(), size_t{4});
-    instanceName_ = std::string(8, '\0');
+    instanceName_ = std::string(len * 2, '\0');
     logkv::encodeHex(instanceName_.data(), instanceName_.size(),
                      reinterpret_cast<const char*>(key_.data()), len, true);
   }
@@ -182,19 +182,21 @@ bool PoWEngine::initialize(int num_threads) {
     }
     if (destruction_requested_) {
       LOGTRACE << "initialize aborted before finishing";
-      throw std::runtime_error(
-        "Initialization aborted after before finishing.");
+      throw std::runtime_error("Initialization aborted before finishing.");
     }
-    auto rxvmSptr = acquireVM();
-    releaseVM(rxvmSptr);
+    randomx_vm* warmVm = randomx_create_vm(flags, cache_, dataset_);
+    if (!warmVm) {
+      throw std::runtime_error("Failed to allocate initial RandomX VM");
+    }
+    releaseVM(std::make_shared<RandomXVM>(warmVm));
     LOGTRACE << "initialize finished";
     state_ = PoWEngineState::Ready;
     return true;
-  } catch (const std::runtime_error& e) {
+  } catch (const std::exception& e) {
     error_message_ = e.what();
     LOGTRACE << "initialize error" << VAR(error_message_);
-    state_ = PoWEngineState::Error;
     cleanup();
+    state_ = PoWEngineState::Error;
     return false;
   }
 }
@@ -273,7 +275,6 @@ void PoWEngine::cleanup() {
   cache_ = nullptr;
   key_.clear();
   // instanceName_.clear(); -- used by dtor to print
-  error_message_.clear();
 }
 
 void PoWEngine::move_from(PoWEngine&& other) {
@@ -281,6 +282,7 @@ void PoWEngine::move_from(PoWEngine&& other) {
   cache_ = other.cache_;
   dataset_ = other.dataset_;
   vmPool_ = std::move(other.vmPool_);
+  vmsToKeep_ = other.vmsToKeep_;
   is_full_mem_ = other.is_full_mem_;
   key_ = std::move(other.key_);
   instanceName_ = std::move(other.instanceName_);

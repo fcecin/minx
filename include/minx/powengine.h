@@ -42,6 +42,10 @@ class RandomXVMReleaser {
 public:
   RandomXVMReleaser(PoWEngine* powEngine, std::shared_ptr<RandomXVM> rxvmSptr);
   ~RandomXVMReleaser();
+  RandomXVMReleaser(const RandomXVMReleaser&) = delete;
+  RandomXVMReleaser& operator=(const RandomXVMReleaser&) = delete;
+  RandomXVMReleaser(RandomXVMReleaser&&) = delete;
+  RandomXVMReleaser& operator=(RandomXVMReleaser&&) = delete;
   randomx_vm* vm();
 
 private:
