@@ -406,6 +406,9 @@ public:
 
   size_t peerCount() const { return peers_.size(); }
   size_t channelCount(const SockAddr& peer) const;
+  size_t pendingOpenCount() const {
+    return pendingOpensCur_.size() + pendingOpensPrev_.size();
+  }
   bool isEstablished(const SockAddr& peer, uint32_t channel_id) const;
   uint64_t sessionToken(const SockAddr& peer, uint32_t channel_id) const;
 
@@ -557,6 +560,7 @@ private:
     RxAckTracker rxAck;
     bool ackPending = false;
     bool windowUpdatePending = false;
+    bool confirmPending = false; // initiator awaiting Leg 3 ack-eliciting confirm
     uint32_t ackElicitingSinceLastAck = 0;
     uint64_t ackDeadlineUs = 0;
     bool hasSentAnything = false;
@@ -586,22 +590,6 @@ private:
     bool handlerEstablished = false;
     CloseReason closeReason = CloseReason::APPLICATION;
 
-    // Pending peer-restart handshake awaiting return-routability confirmation
-    // via a CHANNEL packet carrying the newly derived session_token.
-    struct PendingRestart {
-      uint64_t nonceRemote = 0;
-      uint64_t nonceLocal = 0;
-      uint64_t sessionToken = 0;
-      uint32_t peerRate = 0;
-      uint32_t peerBurst = 0;
-      uint32_t peerInitMaxData = 0;
-      uint16_t peerInitRwndMsgs = 0;
-      uint16_t peerMaxAckDelayUnits = 0;
-      size_t openWireBytes = 0;
-      size_t acceptWireBytes = 0;
-    };
-    std::optional<PendingRestart> pendingRestart;
-
     // Graceful "drain then close" state
     bool closeOnDrain = false;
     CloseReason closeOnDrainReason = CloseReason::APPLICATION;
@@ -610,6 +598,40 @@ private:
 
   struct PeerState {
     std::unordered_map<uint32_t, ChannelState> channels;
+  };
+
+  // Bounded flipping double-bucket (2 x 1024 = 2048 max) half-open handshake
+  // table. Absorbs unauthenticated HS_OPEN packets (both brand-new opens and
+  // fresh-nonce peer restarts) without touching peers_, allocating
+  // ChannelState, calling onAccept(), or reflecting data until Leg 3 (a
+  // CHANNEL packet carrying sessionToken) proves return-routability.
+  static constexpr size_t PENDING_OPEN_BUCKET_CAP = 1024;
+  static constexpr uint64_t PENDING_OPEN_TTL_US = 5'000'000ULL;
+
+  struct PendingOpenKey {
+    SockAddr peer;
+    uint32_t channelId = 0;
+    uint64_t sessionToken = 0;
+    bool operator<(const PendingOpenKey& o) const {
+      if (peer != o.peer)
+        return peer < o.peer;
+      if (channelId != o.channelId)
+        return channelId < o.channelId;
+      return sessionToken < o.sessionToken;
+    }
+  };
+
+  struct PendingOpen {
+    uint64_t nonceRemote = 0;
+    uint64_t nonceLocal = 0;
+    uint32_t peerRate = 0;
+    uint32_t peerBurst = 0;
+    uint32_t peerInitMaxData = 0;
+    uint16_t peerInitRwndMsgs = 0;
+    uint16_t peerMaxAckDelayUnits = 0;
+    size_t openWireBytes = 0;
+    size_t acceptWireBytes = 0;
+    bool chargedToExisting = false;
   };
 
   // -----------------------------------------------------------------------
@@ -630,11 +652,26 @@ private:
   void emitHandshake(const SockAddr& peer, uint32_t channel_id,
                      ChannelState& cs, HandshakeKind kind);
   size_t emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
-                             ChannelState& cs, HandshakeKind kind,
+                             ChannelState* cs, HandshakeKind kind,
                              uint64_t nonceLocal, uint64_t sessionToken,
                              bool chargeMetrics);
   void emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
                           ChannelState& cs);
+  void emitHandshakeCloseRaw(const SockAddr& peer, uint32_t channel_id,
+                             uint64_t sessionToken,
+                             ChannelState* cs = nullptr);
+
+  // Bounded 3-way PendingOpen double-bucket helpers
+  void maybeFlipPendingOpens();
+  void putPendingOpen(const SockAddr& peer, uint32_t channel_id,
+                      uint64_t sessionToken, const PendingOpen& po);
+  std::optional<PendingOpen> takePendingOpen(const SockAddr& peer,
+                                             uint32_t channel_id,
+                                             uint64_t sessionToken);
+  ChannelState* acceptPendingOpen(const SockAddr& peer, uint32_t channel_id,
+                                  uint64_t sessionToken, const PendingOpen& po,
+                                  size_t wireBytes, bool inboundCharged,
+                                  ChannelState* existing);
   size_t driveChannelSend(const SockAddr& peer, uint32_t channel_id,
                           ChannelState& cs, size_t maxPackets,
                           bool ignorePacing = false);
@@ -722,6 +759,9 @@ private:
 
   RudpConfig config_;
   std::map<SockAddr, PeerState> peers_;
+  std::map<PendingOpenKey, PendingOpen> pendingOpensCur_;
+  std::map<PendingOpenKey, PendingOpen> pendingOpensPrev_;
+  uint64_t pendingOpenFlipUs_ = 0;
   Listener* listener_; // mandatory, asserted non-null at construction
   Minx* minx_;         // optional, may be null
   Csprng rng_;

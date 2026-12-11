@@ -11,10 +11,15 @@ MINX_EXTENSION suite, with TCP-grade congestion control, loss detection,
 pacing, and end-to-end flow control. It rides on top of MINX's
 connectionless UDP substrate and adds:
 
-- A short handshake (OPEN / ACCEPT) that establishes per-channel
-  session tokens between two peers, defending against off-path
-  injection, and exchanges initial flow-control windows and optional
-  static token-bucket ceilings.
+- A 3-way handshake (`HS_OPEN` → `HS_ACCEPT` → confirming `CHANNEL`
+  packet carrying the derived 64-bit `session_token`) that proves
+  return-routability before the responder allocates a `ChannelState`,
+  invokes `onAccept`, tears down an existing session on peer restart, or
+  reflects outbound data. Unauthenticated `HS_OPEN`s are absorbed in a
+  bounded flipping double-bucket `PendingOpen` cache (2 × 1,024 = 2,048
+  max, 5 s bucket TTL). For client-first protocols, Leg 3 piggybacks on
+  the first data packet (zero extra RTT); for idle opens, an
+  ack-eliciting confirm probe ensures PTO recovery if Leg 3 is lost.
 - A reliable in-order message stream per channel backed by QUIC RFC 9002–
   style monotonic packet numbers, multi-range SACK blocks (up to 16
   disjoint ranges), unambiguous RTT estimation (`min_rtt` / `srtt` /
