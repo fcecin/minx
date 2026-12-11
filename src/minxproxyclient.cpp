@@ -126,6 +126,8 @@ uint64_t MinxProxyClient::generatePassword() { return rng_.nextNonZero(); }
 // =============================================================================
 
 void MinxProxyClient::createPoWEngine(const Hash& key) {
+  if (powEngine_ && powEngineKey_ == key)
+    return;
   powEngineKey_ = key;
   powEngine_ = std::make_shared<PoWEngine>(
     std::span<const uint8_t>(key.data(), key.size()), useDataset_);
@@ -332,7 +334,8 @@ void MinxProxyClient::dispatchMessage(const uint8_t* data, size_t len) {
   }
 
   case MINX_PROVE_WORK: {
-    if (len < 1 + 1 + 8 + 8 + 32 + 32 + 8 + 8 + 32)
+    if (len < 1 + MinxProveWork::SIZE ||
+        len > 1 + MinxProveWork::SIZE + MAX_DATA_SIZE)
       break;
     uint8_t version = data[off++];
     uint64_t gpassword, spassword;

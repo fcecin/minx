@@ -1708,4 +1708,55 @@ BOOST_AUTO_TEST_CASE(TestProxySweepClearsQueuedCountForClosedClient) {
   proxy.stop();
 }
 
+// Regression:
+// 1) Oversized incoming MINX_PROVE_WORK frames (> MAX_DATA_SIZE) are dropped.
+// 2) Duplicate createPoWEngine(key) skips rebuilding an existing engine.
+BOOST_AUTO_TEST_CASE(TestProxyClientOversizedProveWorkAndDuplicatePowEngine) {
+  asio::io_context io;
+  tcp::acceptor acceptor(
+    io, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  MinxMockListener listener;
+  minx::MinxProxyClient client(&listener, /*useDataset=*/false);
+  BOOST_REQUIRE(client.connect(acceptor.local_endpoint()));
+  tcp::socket proxySide(io);
+  acceptor.accept(proxySide);
+
+  auto sendFrame = [&](const std::vector<uint8_t>& body) {
+    uint8_t header[2] = {static_cast<uint8_t>(body.size() >> 8),
+                         static_cast<uint8_t>(body.size() & 0xFF)};
+    asio::write(proxySide, asio::buffer(header, 2));
+    asio::write(proxySide, asio::buffer(body));
+  };
+
+  std::vector<uint8_t> oversizedPw(
+    1 + minx::MinxProveWork::SIZE + minx::MAX_DATA_SIZE + 1, 0x55);
+  oversizedPw[0] = minx::MINX_PROVE_WORK;
+  std::vector<uint8_t> validPw(1 + minx::MinxProveWork::SIZE, 0);
+  validPw[0] = minx::MINX_PROVE_WORK;
+
+  sendFrame(oversizedPw);
+  sendFrame(validPw);
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (listener.stats.proveWork < 1 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_CHECK_EQUAL(listener.stats.proveWork, 1);
+  client.disconnect();
+
+  // Duplicate createPoWEngine with same key must keep the already-ready engine.
+  minx::Hash key{};
+  key[0] = 0x7E;
+  client.createPoWEngine(key);
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (!client.checkPoWEngine(key) &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  BOOST_REQUIRE(client.checkPoWEngine(key));
+  client.createPoWEngine(key); // duplicate key -> no-op
+  BOOST_CHECK(client.checkPoWEngine(key));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
