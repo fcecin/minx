@@ -501,6 +501,7 @@ private:
     uint64_t srttUs = 100'000;   // 100 ms initial RTT
     uint64_t rttvarUs = 50'000;  // 50 ms initial RTTVAR
     uint64_t latestRttUs = 0;
+    uint64_t peerMaxAckDelayUs = 25'000; // negotiated in HS_OPEN/HS_ACCEPT
 
     // Congestion control: TCP CUBIC (RFC 9438) + PRR (RFC 6937)
     uint64_t cwnd = 10 * MAX_PACKET_SIZE; // IW10 = 12,800 bytes
@@ -585,6 +586,7 @@ private:
       uint32_t peerBurst = 0;
       uint32_t peerInitMaxData = 0;
       uint16_t peerInitRwndMsgs = 0;
+      uint16_t peerMaxAckDelayUnits = 0;
       size_t openWireBytes = 0;
       size_t acceptWireBytes = 0;
     };

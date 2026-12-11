@@ -1693,10 +1693,11 @@ static size_t confirmRestartFromQueuedAccept(FakeWire& wire, Rudp& receiver,
   BOOST_REQUIRE(!wire.queue.empty());
   const Bytes& acceptRaw = wire.queue.back().bytes;
   // HS_ACCEPT wire = key(8) + cid(4) + kind(1) + nonce(8) + rate(4) + burst(4)
-  //                + init_max_data(4) + init_rwnd_msgs(2) + session_token(8) + crc(4)
-  BOOST_REQUIRE_GE(acceptRaw.size(), 8u + 35u + 4u);
+  //                + init_max_data(4) + init_rwnd_msgs(2) + max_ack_delay(2)
+  //                + session_token(8) + crc(4)
+  BOOST_REQUIRE_GE(acceptRaw.size(), 8u + 37u + 4u);
   minx::ConstBuffer ab(acceptRaw);
-  ab.setReadPos(8u + 4u + 1u + 8u + 4u + 4u + 4u + 2u);
+  ab.setReadPos(8u + 4u + 1u + 8u + 4u + 4u + 4u + 2u + 2u);
   const uint64_t token = ab.get<uint64_t>();
   wire.queue.pop_back();
 
@@ -1766,6 +1767,7 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartFiresFullTriad) {
   fb.put<uint32_t>(0xFFFFFFFFu);           // advertised burst (unlimited)
   fb.put<uint32_t>(2 * 1024 * 1024);       // initial_max_data
   fb.put<uint16_t>(1024);                  // initial_rwnd_msgs
+  fb.put<uint16_t>(0);                     // max_ack_delay_units
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
 
@@ -3215,6 +3217,7 @@ BOOST_AUTO_TEST_CASE(TestRudpLifecycleHookPeerRestart) {
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(2 * 1024 * 1024);
   fb.put<uint16_t>(1024);
+  fb.put<uint16_t>(0);
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
@@ -3267,6 +3270,7 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartCountsTheOpenOnce) {
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(2 * 1024 * 1024);
   fb.put<uint16_t>(1024);
+  fb.put<uint16_t>(0);
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
@@ -3344,6 +3348,7 @@ BOOST_AUTO_TEST_CASE(TestRudpOpenOnAClosedChannelCountsOnce) {
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(2 * 1024 * 1024);
   fb.put<uint16_t>(1024);
+  fb.put<uint16_t>(0);
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, mid);
@@ -3398,6 +3403,7 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsResetOnPeerRestart) {
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(2 * 1024 * 1024);
   fb.put<uint16_t>(1024);
+  fb.put<uint16_t>(0);
   body.resize(fb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
@@ -3410,8 +3416,9 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsResetOnPeerRestart) {
   BOOST_TEST(m2->openedAtUs == 9000u);
   // HS_OPEN body (v1) = channel_id u32 + kind u8 + nonce u64 +
   // advertised_rate u32 + advertised_burst u32 + init_max_data u32 +
-  // init_rwnd_msgs u16 = 27 bytes; plus 8-byte key and 4-byte CRC32C.
-  static constexpr size_t HS_OPEN_BODY_SIZE = 4 + 1 + 8 + 4 + 4 + 4 + 2;
+  // init_rwnd_msgs u16 + max_ack_delay_units u16 = 29 bytes; plus 8-byte key
+  // and 4-byte CRC32C.
+  static constexpr size_t HS_OPEN_BODY_SIZE = 4 + 1 + 8 + 4 + 4 + 4 + 2 + 2;
   static constexpr size_t HS_OPEN_WIRE_SIZE =
     HS_OPEN_BODY_SIZE + MinxStdExtensions::KEY_SIZE + Rudp::CRC_SIZE;
   BOOST_TEST(m2->bytesReceived == HS_OPEN_WIRE_SIZE + confirmWire);
@@ -4460,6 +4467,7 @@ BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsAcceptIsDroppedAndDoesNotBreakHandshake) {
   sb.put<uint32_t>(0xFFFFFFFFu);
   sb.put<uint32_t>(2 * 1024 * 1024);
   sb.put<uint16_t>(1024);
+  sb.put<uint16_t>(0);
   sb.put<uint64_t>(0x1111222233334444ULL); // wrong session_token
   spoof.resize(sb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, spoof);
@@ -4509,6 +4517,7 @@ BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsOpenDoesNotKillEstablishedChannel) {
   sb.put<uint32_t>(0xFFFFFFFFu);
   sb.put<uint32_t>(2 * 1024 * 1024);
   sb.put<uint16_t>(1024);
+  sb.put<uint16_t>(0);
   spoof.resize(sb.getSize());
   appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, spoof);
   bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, spoof, now);
@@ -4525,6 +4534,86 @@ BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsOpenDoesNotKillEstablishedChannel) {
   wire.deliverAll(now);
   BOOST_REQUIRE_EQUAL(bobL.received.size(), 2u);
   BOOST_TEST(bobL.received[1].data == B("after"));
+}
+
+// Regression (Proto Fix 2): endpoints with mismatched baseTickInterval must
+// negotiate peerMaxAckDelayUs in the handshake so a 0-tick sender does not
+// clamp a 25ms delayed-ACK peer's ack_delay to 0 or omit it from PTO.
+BOOST_AUTO_TEST_CASE(TestRudpNegotiatesPeerMaxAckDelay) {
+  minx::RudpConfig aliceCfg;
+  aliceCfg.baseTickInterval = std::chrono::microseconds::zero(); // local max_ack_delay = 0
+  aliceCfg.rngSeed = 0xAA30;
+  TestListener aliceL;
+  Rudp alice(&aliceL, aliceCfg);
+
+  minx::RudpConfig bobCfg;
+  bobCfg.baseTickInterval = std::chrono::milliseconds(100); // local max_ack_delay = 25ms
+  bobCfg.rngSeed = 0xAA31;
+  TestListener bobL;
+  Rudp bob(&bobL, bobCfg);
+
+  const SockAddr aA = makeAddr(40930), bA = makeAddr(40931);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  // Handshake over a 10ms RTT path (5ms one-way).
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 8) != nullptr);
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  now += 5'000;
+  wire.deliverN(1, now); // HS_OPEN arrives at bob at t=15ms; bob emits HS_ACCEPT
+  now += 5'000;
+  wire.deliverN(1, now); // HS_ACCEPT arrives at alice at t=20ms (RTT = 10ms)
+  now += 5'000;
+  wire.deliverAll(now); // confirm packet arrives at bob
+  BOOST_REQUIRE(alice.isEstablished(bA, 8));
+  BOOST_REQUIRE(bob.isEstablished(aA, 8));
+
+  // Warm up Bob's hasSentAnything flag with one quick message (first packet
+  // elicits an immediate ACK by design) so the next packet exercises delayed ACK.
+  now = 30'000;
+  alice.tick(now);
+  BOOST_REQUIRE(alice.push(bA, 8, B("warmup"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  now = 35'000;
+  wire.deliverN(1, now); // Bob immediately ACKs
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  now = 40'000;
+  wire.deliverN(1, now); // Alice receives ACK (RTT = 10ms, rttvar = 3.75ms)
+  BOOST_REQUIRE(wire.queue.empty());
+
+  // Alice sends one packet; bob holds its delayed ACK for 25ms.
+  now = 100'000;
+  alice.tick(now);
+  BOOST_REQUIRE(alice.push(bA, 8, B("ping"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+
+  // Deliver to bob at t=105ms; bob arms delayed ACK for t=130ms (25ms).
+  now = 105'000;
+  wire.deliverN(1, now);
+  BOOST_REQUIRE(wire.queue.empty()); // bob delayed the ACK
+
+  // At t=129ms (29ms after alice sent), alice's PTO must NOT have fired yet
+  // because PTO includes bob's negotiated 25ms max_ack_delay (~50ms total,
+  // whereas without negotiation it would only be srtt+4*rttvar = 25ms).
+  alice.tick(129'000);
+  BOOST_TEST(wire.queue.empty(),
+             "Alice must not spuriously PTO while Bob's negotiated 25ms ACK delay is pending");
+
+  // Bob's delayed ACK fires at t=130ms, arrives at alice at t=135ms (total
+  // sample 35ms, bob reports ack_delay=25ms -> adjusted RTT = 10ms, NOT 35ms).
+  bob.tick(130'000);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  wire.deliverN(1, 135'000);
+  const auto st = alice.transportStatsFor(bA, 8);
+  BOOST_REQUIRE(st.has_value());
+  BOOST_TEST(st->srttUs <= 10'500u,
+             "SRTT should subtract Bob's negotiated ack_delay (got "
+               << st->srttUs << " us)");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

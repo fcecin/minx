@@ -71,10 +71,11 @@ constexpr uint64_t ZWP_MAX_US = 2'000'000ULL; // 2 s
 
 // Wire body sizes (excluding 8-byte stdext routing key and 4-byte CRC trailer).
 constexpr size_t HANDSHAKE_HEADER_SIZE = 4 + 1;
-// channel_id(4) + kind(1) + nonce(8) + rate(4) + burst(4) + init_max_data(4) + init_rwnd_msgs(2)
-constexpr size_t HANDSHAKE_OPEN_BODY_SIZE = HANDSHAKE_HEADER_SIZE + 8 + 4 + 4 + 4 + 2; // 27
+// channel_id(4) + kind(1) + nonce(8) + rate(4) + burst(4) + init_max_data(4) +
+// init_rwnd_msgs(2) + max_ack_delay_units(2)
+constexpr size_t HANDSHAKE_OPEN_BODY_SIZE = HANDSHAKE_HEADER_SIZE + 8 + 4 + 4 + 4 + 2 + 2; // 29
 // HS_ACCEPT adds session_token(8) binding ACCEPT to OPEN's initiator nonce.
-constexpr size_t HANDSHAKE_ACCEPT_BODY_SIZE = HANDSHAKE_OPEN_BODY_SIZE + 8; // 35
+constexpr size_t HANDSHAKE_ACCEPT_BODY_SIZE = HANDSHAKE_OPEN_BODY_SIZE + 8; // 37
 // channel_id(4) + kind(1) + session_token(8)
 constexpr size_t HANDSHAKE_CLOSE_BODY_SIZE = HANDSHAKE_HEADER_SIZE + 8; // 13
 // channel_id(4) + token(8) + pkt_num(4) + flags(1) + max_data(8) + rwnd_msgs(2) + solid_ack(4) + reliable_count(1)
@@ -751,7 +752,7 @@ uint64_t Rudp::computeLossDelayUs(const ChannelState& cs) const {
 uint64_t Rudp::computePtoDurationUs(const ChannelState& cs) const {
   const uint64_t pto =
     cs.srttUs + std::max(4 * cs.rttvarUs, TIMER_GRANULARITY_US) +
-    maxAckDelayUs_;
+    cs.peerMaxAckDelayUs;
   return std::min(pto, MAX_PTO_US);
 }
 
@@ -883,7 +884,7 @@ void Rudp::updateRtt(ChannelState& cs, uint64_t latestRttUs,
   if (latestRttUs < cs.minRttUs) {
     cs.minRttUs = latestRttUs;
   }
-  const uint64_t clampedDelay = std::min(ackDelayUs, maxAckDelayUs_);
+  const uint64_t clampedDelay = std::min(ackDelayUs, cs.peerMaxAckDelayUs);
   uint64_t adjustedRtt = latestRttUs;
   if (latestRttUs >= cs.minRttUs + clampedDelay) {
     adjustedRtt = latestRttUs - clampedDelay;
@@ -1129,7 +1130,7 @@ bool Rudp::detectLostPackets(ChannelState& cs) {
     if (cs.hasRttSample && lastLostTimeUs > firstLostTimeUs) {
       const uint64_t persistDur =
         3 * (cs.srttUs + std::max(4 * cs.rttvarUs, TIMER_GRANULARITY_US) +
-             maxAckDelayUs_);
+             cs.peerMaxAckDelayUs);
       if (lastLostTimeUs - firstLostTimeUs >= persistDur) {
         persistent = true;
       }
@@ -1684,9 +1685,10 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
   const uint32_t peerBurst = buf.get<uint32_t>();
   const uint32_t peerInitMaxData = buf.get<uint32_t>();
   const uint16_t peerInitRwndMsgs = buf.get<uint16_t>();
+  const uint16_t peerMaxAckDelayUnits = buf.get<uint16_t>();
 
   auto applyPeerFlowInit = [&](ChannelState& cs, uint32_t initMaxData,
-                               uint16_t initRwndMsgs) {
+                               uint16_t initRwndMsgs, uint16_t maxAckUnits) {
     cs.peerMaxDataBytes =
       (initMaxData > 0)
         ? static_cast<uint64_t>(initMaxData)
@@ -1695,6 +1697,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       (initRwndMsgs > 0)
         ? static_cast<uint32_t>(initRwndMsgs)
         : static_cast<uint32_t>(config_.maxReorderMessagesPerChannel);
+    cs.peerMaxAckDelayUs =
+      static_cast<uint64_t>(maxAckUnits) * ACK_DELAY_UNIT_US;
   };
 
   if (kind == HS_OPEN) {
@@ -1724,7 +1728,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       cs->handshakeState = HandshakeState::ACCEPT_SENT;
       cs->lastHandshakeAttemptUs = currentTimeUs_;
       initChannelBucket(*cs, peerRate, peerBurst);
-      applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs);
+      applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs,
+                        peerMaxAckDelayUnits);
       emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
       promoteToEstablished(peer, channel_id, *cs);
       return;
@@ -1748,6 +1753,7 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
         pr.peerBurst = peerBurst;
         pr.peerInitMaxData = peerInitMaxData;
         pr.peerInitRwndMsgs = peerInitRwndMsgs;
+        pr.peerMaxAckDelayUnits = peerMaxAckDelayUnits;
         pr.openWireBytes = wireBytes;
         cs->pendingRestart = pr;
       } else {
@@ -1775,7 +1781,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     cs->handshakeState = HandshakeState::ACCEPT_SENT;
     cs->lastHandshakeAttemptUs = currentTimeUs_;
     initChannelBucket(*cs, peerRate, peerBurst);
-    applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs);
+    applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs,
+                      peerMaxAckDelayUnits);
     wireHandler(peer, channel_id, *cs, std::move(handler));
     if (cs->handshakeState == HandshakeState::CLOSED)
       return;
@@ -1806,7 +1813,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
   cs->nonceRemote = nonce;
   cs->sessionToken = expectedToken;
   initChannelBucket(*cs, peerRate, peerBurst);
-  applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs);
+  applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs,
+                    peerMaxAckDelayUnits);
   promoteToEstablished(peer, channel_id, *cs);
   // Ensure at least one CHANNEL packet carrying session_token is emitted
   // (piggybacked on queued data if any, else a minimal confirm packet) so a
@@ -1931,6 +1939,8 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
         (pr.peerInitRwndMsgs > 0)
           ? static_cast<uint32_t>(pr.peerInitRwndMsgs)
           : static_cast<uint32_t>(config_.maxReorderMessagesPerChannel);
+      cs->peerMaxAckDelayUs =
+        static_cast<uint64_t>(pr.peerMaxAckDelayUnits) * ACK_DELAY_UNIT_US;
       cs->metrics.bytesReceived = pr.openWireBytes + wireBytes;
       cs->metrics.bytesSent = pr.acceptWireBytes;
       wireHandler(peer, channel_id, *cs, std::move(handler));
@@ -2318,8 +2328,13 @@ size_t Rudp::emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
   const uint16_t wireRwndMsgs = static_cast<uint16_t>(
     std::min<size_t>(config_.maxReorderMessagesPerChannel,
                      std::numeric_limits<uint16_t>::max()));
+  const uint16_t wireMaxAckDelayUnits = static_cast<uint16_t>(
+    std::min<uint64_t>((maxAckDelayUs_ + ACK_DELAY_UNIT_US - 1) /
+                         ACK_DELAY_UNIT_US,
+                       std::numeric_limits<uint16_t>::max()));
   buf.put<uint32_t>(wireMaxData);
   buf.put<uint16_t>(wireRwndMsgs);
+  buf.put<uint16_t>(wireMaxAckDelayUnits);
   if (kind == HS_ACCEPT) {
     buf.put<uint64_t>(sessionToken);
   }
