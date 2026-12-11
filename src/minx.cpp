@@ -129,6 +129,19 @@ uint16_t Minx::openSocket(const SockAddr& sockAddr, IOContext& netIO,
     LOGTRACE << "openSocket socket already exists";
     return 0;
   }
+  auto resetPartialSocketState = [this]() {
+    if (socket_) {
+      boost::system::error_code ec;
+      socket_->close(ec);
+      socket_.reset();
+    }
+    netIORetryTimer_.reset();
+    netIOStrand_.reset();
+    netIOWorkGuard_.reset();
+    taskIOWorkGuard_.reset();
+    netIO_ = nullptr;
+    taskIO_ = nullptr;
+  };
   netIO_ = &netIO;
   taskIO_ = &taskIO;
   netIOWorkGuard_ = std::make_unique<
@@ -142,7 +155,12 @@ uint16_t Minx::openSocket(const SockAddr& sockAddr, IOContext& netIO,
       netIO_->get_executor());
   netIORetryTimer_ = std::make_unique<boost::asio::steady_timer>(*netIO_);
   socket_ = std::make_unique<boost::asio::ip::udp::socket>(*netIO_);
-  socket_->open(sockAddr.protocol());
+  try {
+    socket_->open(sockAddr.protocol());
+  } catch (...) {
+    resetPartialSocketState();
+    throw;
+  }
 
   try {
     boost::asio::socket_base::receive_buffer_size rBuf;
@@ -177,19 +195,6 @@ uint16_t Minx::openSocket(const SockAddr& sockAddr, IOContext& netIO,
       LOGTRACE << "openSocket ipv6 failed to set option v6_only == false";
     }
   }
-  auto resetPartialSocketState = [this]() {
-    if (socket_) {
-      boost::system::error_code ec;
-      socket_->close(ec);
-      socket_.reset();
-    }
-    netIORetryTimer_.reset();
-    netIOStrand_.reset();
-    netIOWorkGuard_.reset();
-    taskIOWorkGuard_.reset();
-    netIO_ = nullptr;
-    taskIO_ = nullptr;
-  };
   try {
     socket_->bind(sockAddr);
     boost::system::error_code ec;
@@ -217,24 +222,25 @@ uint16_t Minx::openSocket(const IPAddr& ipAddr, uint16_t port, IOContext& netIO,
 
 void Minx::closeSocket(bool shouldPoll) {
   LOGTRACE << "closeSocket";
-  socketClosing_ = true;
   std::lock_guard lock(socketStateMutex_);
   if (!socket_) {
     return;
   }
-  if (netIORetryTimer_) {
-    netIORetryTimer_->cancel();
-  }
-  std::atomic<bool> done_flag(false);
-  boost::asio::post(*netIOStrand_, [this, &done_flag]() {
+  socketClosing_ = true;
+  ++netIOHandlerCount_;
+  boost::asio::post(*netIOStrand_, [this]() {
+    if (netIORetryTimer_) {
+      netIORetryTimer_->cancel();
+    }
     if (socket_) {
       boost::system::error_code ec;
       socket_->close(ec);
       socket_.reset();
     }
+    --netIOHandlerCount_;
   });
   LOGTRACE << "closeSocket join netIO";
-  while (socket_ || netIOHandlerCount_ > 0) {
+  while (netIOHandlerCount_ > 0) {
     if (shouldPoll && netIO_) {
       try {
         netIO_->poll();

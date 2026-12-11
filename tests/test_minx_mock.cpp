@@ -784,4 +784,42 @@ BOOST_AUTO_TEST_CASE(TestSmallRecvRingMultiThreadTaskIO) {
     t.join();
 }
 
+// Regression: calling closeSocket() while no socket is open must not leave
+// socketClosing_ stuck true and silently break a subsequent openSocket().
+BOOST_AUTO_TEST_CASE(TestCloseSocketWhenClosedAllowsReopen) {
+  TestNode serverNode("Server", "127.0.0.1", 0);
+  registerNode(serverNode);
+  // Close before ever opening.
+  serverNode.minx->closeSocket();
+  serverNode.startNetwork();
+  BOOST_REQUIRE(serverNode.boundPort() > 0);
+
+  TestNode clientNode("Client", "127.0.0.1", 0);
+  registerNode(clientNode);
+  clientNode.minx->closeSocket();
+  clientNode.startNetwork();
+
+  minx::SockAddr srvAddr(boost::asio::ip::make_address("127.0.0.1"),
+                         serverNode.boundPort());
+  clientNode.minx->sendApplication(srvAddr, {(char)0x42}, 0x05);
+  waitForCondition([&]() { return serverNode.listener.stats.application == 1; },
+                   3);
+  BOOST_TEST(serverNode.listener.stats.application == 1);
+
+  // Double-close and reopen on the same Minx instance.
+  serverNode.minx->closeSocket();
+  serverNode.minx->closeSocket();
+  serverNode.netio.restart();
+  serverNode.taskio.restart();
+  serverNode.startNetwork();
+  BOOST_REQUIRE(serverNode.boundPort() > 0);
+
+  minx::SockAddr srvAddr2(boost::asio::ip::make_address("127.0.0.1"),
+                          serverNode.boundPort());
+  clientNode.minx->sendApplication(srvAddr2, {(char)0x43}, 0x05);
+  waitForCondition([&]() { return serverNode.listener.stats.application == 2; },
+                   3);
+  BOOST_TEST(serverNode.listener.stats.application == 2);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
