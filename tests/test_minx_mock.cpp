@@ -720,4 +720,68 @@ BOOST_AUTO_TEST_CASE(TestConcurrentMultiThreadSend) {
   srvTaskT.join();
 }
 
+// Multi-threaded taskIO burst through a tiny recv ring buffer with sampled spam
+// scoring exercises atomic RecvSlot::busy_ acquire/release and spamSampleCounter_.
+BOOST_AUTO_TEST_CASE(TestSmallRecvRingMultiThreadTaskIO) {
+  MinxMockListener srvListener;
+  std::atomic<int> received{0};
+  srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
+                                  const minx::Bytes& data) {
+    BOOST_TEST(data.size() == 2u);
+    ++received;
+  };
+
+  minx::MinxConfig srvCfg;
+  srvCfg.trustLoopback = true;
+  srvCfg.recvBuffersSize = 4;
+  srvCfg.spamThreshold = 65535;
+  srvCfg.spamSampleRate = 2;
+
+  minx::Minx server(&srvListener, srvCfg);
+  minx::IOContext srvNet, srvTask;
+  uint16_t srvPort = server.openSocket(
+    minx::SockAddr(boost::asio::ip::make_address("127.0.0.1"), 0), srvNet,
+    srvTask);
+  BOOST_REQUIRE(srvPort > 0);
+  std::thread srvNetT([&]() { minx::runIOContext(srvNet); });
+  std::vector<std::thread> srvTaskThreads;
+  for (int i = 0; i < 4; ++i)
+    srvTaskThreads.emplace_back([&]() { minx::runIOContext(srvTask); });
+
+  MinxMockListener cliListener;
+  minx::Minx client(&cliListener, minx::MinxConfig{.trustLoopback = true});
+  minx::IOContext cliNet, cliTask;
+  BOOST_REQUIRE(client.openSocket(
+                  minx::SockAddr(boost::asio::ip::make_address("127.0.0.1"), 0),
+                  cliNet, cliTask) > 0);
+  std::thread cliNetT([&]() { minx::runIOContext(cliNet); });
+  std::thread cliTaskT([&]() { minx::runIOContext(cliTask); });
+
+  const minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), srvPort);
+  constexpr int kPackets = 120;
+  for (int i = 0; i < kPackets; ++i) {
+    client.sendApplication(dst, {static_cast<char>(i & 0xFF), 0x55}, 0x11);
+  }
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (received.load() < kPackets &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_TEST(received.load() == kPackets);
+
+  client.closeSocket(false);
+  cliNet.stop();
+  cliTask.stop();
+  cliNetT.join();
+  cliTaskT.join();
+
+  server.closeSocket(false);
+  srvNet.stop();
+  srvTask.stop();
+  srvNetT.join();
+  for (auto& t : srvTaskThreads)
+    t.join();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

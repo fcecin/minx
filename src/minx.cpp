@@ -67,7 +67,7 @@ Minx::Minx(MinxListener* listener, const MinxConfig config)
   if (!listener_) {
     throw std::runtime_error("listener cannot be nullptr");
   }
-  recvBuffersInfo_.resize(config.recvBuffersSize);
+  recvBuffersInfo_ = std::make_unique<RecvSlot[]>(config.recvBuffersSize);
   recvBuffers_ = std::make_unique<RecvBufferType[]>(config.recvBuffersSize);
   for (size_t i = 0; i < config.recvBuffersSize; ++i) {
     recvBuffers_[i].setSizeToCapacity();
@@ -453,7 +453,7 @@ bool Minx::replayPoW(const uint64_t time, const Hash& solution) {
 }
 
 uint64_t Minx::filterPoW(const MinxProveWork& msg, const int difficulty) {
-  if (difficulty < minDiff_) {
+  if (difficulty < minDiff_.load(std::memory_order_relaxed)) {
     return MINX_ERROR_LOW_DIFF;
   }
 
@@ -866,9 +866,8 @@ void Minx::receive() {
   }
   size_t bufIndex = 0;
   {
-    std::lock_guard lock(recvBuffersMutex_);
     auto& slot = recvBuffersInfo_[recvBuffersIndex_];
-    if (slot.busy_) {
+    if (slot.busy_.load(std::memory_order_acquire)) {
       // If no more slots, of which are plenty, should wait a long time anyways.
       netIORetryTimer_->expires_after(std::chrono::milliseconds(1));
       ++netIOHandlerCount_;
@@ -886,11 +885,11 @@ void Minx::receive() {
         }));
       return;
     }
-    slot.busy_ = true;
+    slot.busy_.store(true, std::memory_order_relaxed);
     bufIndex = recvBuffersIndex_;
     ++recvBuffersIndex_;
     // recvBuffers_ has the same size as recvBuffersInfo_
-    if (recvBuffersIndex_ >= recvBuffersInfo_.size())
+    if (recvBuffersIndex_ >= config_.recvBuffersSize)
       recvBuffersIndex_ = 0;
   }
 
@@ -911,7 +910,7 @@ void Minx::onReceivePacket(size_t slotIndex,
   auto& slot = recvBuffersInfo_[slotIndex];
 
   if (error == boost::asio::error::operation_aborted || socketClosing_) {
-    slot.busy_ = false;
+    slot.busy_.store(false, std::memory_order_release);
     return; // socket is closing; don't post another receive
   }
 
@@ -923,7 +922,7 @@ void Minx::onReceivePacket(size_t slotIndex,
          ipFilter_.checkIP(slot.remoteAddr_.address()))) {
       LOGDEBUG << "onReceivePacket drop" << SVAR(error)
                << VAR(bytes_transferred) << SVAR(slot.remoteAddr_);
-      slot.busy_ = false;
+      slot.busy_.store(false, std::memory_order_release);
     } else {
       ++taskIOHandlerCount_;
       try {
@@ -931,7 +930,7 @@ void Minx::onReceivePacket(size_t slotIndex,
                           std::bind_front(&Minx::onProcessPacket, this,
                                           slotIndex, bytes_transferred));
       } catch (const std::exception&) { // should never happen
-        slot.busy_ = false;
+        slot.busy_.store(false, std::memory_order_release);
         --taskIOHandlerCount_;
       }
     }
@@ -946,7 +945,7 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
   auto& slot = recvBuffersInfo_[slotIndex];
 
   ScopeExit onExit([&]() {
-    slot.busy_ = false;
+    slot.busy_.store(false, std::memory_order_release);
     --taskIOHandlerCount_;
   });
 
@@ -969,7 +968,9 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
   // Sampled spam scoring for handshaked packets (skip for connected)
   if (!connected && config_.spamSampleRate > 0 && code != MINX_INIT &&
       code != MINX_GET_INFO) {
-    if (++spamSampleCounter_ % config_.spamSampleRate == 0) {
+    if ((spamSampleCounter_.fetch_add(1, std::memory_order_relaxed) + 1) %
+          config_.spamSampleRate ==
+        0) {
       if (spamFilter_.updateAndCheck(remoteAddr_.address())) {
         return;
       }

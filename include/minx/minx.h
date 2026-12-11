@@ -362,15 +362,14 @@ private:
 
   struct RecvSlot {
     SockAddr remoteAddr_;
-    bool busy_ = false;
+    std::atomic<bool> busy_{false};
   };
-  using RecvBuffersInfo = std::vector<RecvSlot>;
+  using RecvBuffersInfo = std::unique_ptr<RecvSlot[]>;
   using RecvBufferType = ArrayBuffer<MAX_UDP_BYTES>;
   using RecvBuffers = std::unique_ptr<RecvBufferType[]>;
 
   RecvBuffers recvBuffers_;
   RecvBuffersInfo recvBuffersInfo_;
-  std::mutex recvBuffersMutex_;
   size_t recvBuffersIndex_ = 0;
 
   std::mutex sendBufferPoolMutex_;
@@ -419,7 +418,7 @@ private:
   std::unordered_set<Hash, SecureHashHasher> workChecking_;
   std::mutex workCheckingMutex_;
 
-  uint8_t minDiff_ = 1;
+  std::atomic<uint8_t> minDiff_{1};
 
   std::shared_mutex spendMutex_;
   uint64_t spendBaseTime_ = 0;
@@ -435,7 +434,7 @@ private:
   Csprng csprng_;
 
   SpamFilter spamFilter_;
-  uint64_t spamSampleCounter_ = 0;
+  std::atomic<uint64_t> spamSampleCounter_{0};
 
   uint64_t updatePoWSpendCacheInternal(uint64_t epochSecs = 0);
 
@@ -509,13 +508,17 @@ public:
    * Set minimum difficulty.
    * @param diff Minimum PoW difficulty.
    */
-  void setMinimumDifficulty(uint8_t minDiff) { minDiff_ = minDiff; }
+  void setMinimumDifficulty(uint8_t minDiff) {
+    minDiff_.store(minDiff, std::memory_order_relaxed);
+  }
 
   /**
    * Get minimum difficulty.
    * @return Current minimum PoW difficulty.
    */
-  uint8_t getMinimumDifficulty() const { return minDiff_; }
+  uint8_t getMinimumDifficulty() const {
+    return minDiff_.load(std::memory_order_relaxed);
+  }
 
   /**
    * Set whether to use RandoMX datasets or just the cache.
