@@ -159,4 +159,23 @@ BOOST_AUTO_TEST_CASE(GetThrowsWhenReadPosPastDataSize) {
   BOOST_CHECK_THROW(buf.get(out), std::out_of_range);
 }
 
+// VectorBuffer and ArrayBuffer own backing storage referenced by Buffer::buf_,
+// so both must be non-copyable and non-movable.
+BOOST_AUTO_TEST_CASE(OwningBuffersAreNonCopyableNonMovable) {
+  static_assert(!std::is_copy_constructible_v<minx::VectorBuffer>);
+  static_assert(!std::is_copy_assignable_v<minx::VectorBuffer>);
+  static_assert(!std::is_move_constructible_v<minx::VectorBuffer>);
+  static_assert(!std::is_move_assignable_v<minx::VectorBuffer>);
+  static_assert(!std::is_copy_constructible_v<minx::ArrayBuffer<16>>);
+  static_assert(!std::is_move_constructible_v<minx::ArrayBuffer<16>>);
+
+  minx::ArrayBuffer<16> ab;
+  ab.put<uint32_t>(0x12345678u);
+  BOOST_CHECK_EQUAL(ab.get<uint32_t>(), 0x12345678u);
+
+  minx::VectorBuffer vb(16);
+  vb.put<uint32_t>(0x87654321u);
+  BOOST_CHECK_EQUAL(vb.get<uint32_t>(), 0x87654321u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

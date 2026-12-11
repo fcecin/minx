@@ -1,6 +1,14 @@
 #ifndef _MINXBUFFER_H_
 #define _MINXBUFFER_H_
 
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <format>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
 #include <boost/asio/buffer.hpp>
 #include <boost/endian/conversion.hpp>
 
@@ -245,7 +253,7 @@ using ConstBuffer = AutoBuffer<const uint8_t>;
  */
 template <size_t N> class ArrayBuffer : public Buffer {
 public:
-  ArrayBuffer() : Buffer(arrayBuf_) {}
+  ArrayBuffer() { setBackingSpan(arrayBuf_); }
   ArrayBuffer(const ArrayBuffer&) = delete;
   ArrayBuffer& operator=(const ArrayBuffer&) = delete;
   ArrayBuffer(ArrayBuffer&&) = delete;
@@ -260,10 +268,14 @@ private:
  */
 class VectorBuffer : public Buffer {
 public:
-  VectorBuffer(const size_t size) {
+  explicit VectorBuffer(const size_t size) {
     vectorBuf_.resize(size);
     setBackingSpan(vectorBuf_);
   }
+  VectorBuffer(const VectorBuffer&) = delete;
+  VectorBuffer& operator=(const VectorBuffer&) = delete;
+  VectorBuffer(VectorBuffer&&) = delete;
+  VectorBuffer& operator=(VectorBuffer&&) = delete;
 
 private:
   std::vector<uint8_t> vectorBuf_;
