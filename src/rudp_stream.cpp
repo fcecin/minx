@@ -4,6 +4,7 @@ LOG_MODULE_DISABLED("rudp_stream")
 #include <minx/rudp/rudp_stream.h>
 
 #include <algorithm>
+#include <limits>
 
 namespace minx {
 
@@ -47,8 +48,7 @@ void RudpStream::onReliableMessage(const Bytes& msg) {
   if (msg.empty())
     return;
 
-  inboundChunks_.push_back(msg);
-  inboundBytes_ += msg.size();
+  appendInbound(msg.data(), msg.size());
   LOGTRACE << "onReliableMessage appended" << VAR(msg.size())
            << VAR(inboundBytes_);
 
@@ -83,6 +83,11 @@ void RudpStream::onClosed(Rudp::CloseReason reason) {
   closeReason_ = reason;
 
   const auto ec = closeReasonToError(reason);
+
+  if (inboundBytes_ == 0) {
+    std::vector<char>().swap(inboundRing_);
+    ringHead_ = 0;
+  }
 
   if (pendingReader_) {
     auto r = std::move(pendingReader_);
@@ -151,6 +156,11 @@ void RudpStream::doClose(bool tearDownChannel) {
   closed_ = true;
   LOGTRACE << "doClose" << VAR(channelId()) << VAR(tearDownChannel);
 
+  if (inboundBytes_ == 0) {
+    std::vector<char>().swap(inboundRing_);
+    ringHead_ = 0;
+  }
+
   if (pendingReader_) {
     auto reader = std::move(pendingReader_);
     pendingReader_ = nullptr;
@@ -173,8 +183,8 @@ void RudpStream::doClose(bool tearDownChannel) {
       rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION);
     }
   } else {
-    inboundChunks_.clear();
-    frontOffset_ = 0;
+    std::vector<char>().swap(inboundRing_);
+    ringHead_ = 0;
     inboundBytes_ = 0;
     if (rudp()) {
       rudp()->updateReceiveBuffer(peer(), channelId(), 0, 0);
@@ -185,6 +195,44 @@ void RudpStream::doClose(bool tearDownChannel) {
 // ---------------------------------------------------------------------------
 // Flow-control feedback & byte-pump helpers
 // ---------------------------------------------------------------------------
+
+void RudpStream::appendInbound(const char* data, std::size_t len) {
+  if (len == 0)
+    return;
+
+  const std::size_t needed = inboundBytes_ + len;
+  if (needed > inboundRing_.size()) {
+    std::size_t newCap = inboundRing_.empty() ? 2048 : inboundRing_.size();
+    while (newCap < needed) {
+      if (newCap > std::numeric_limits<std::size_t>::max() / 2) {
+        newCap = needed;
+        break;
+      }
+      newCap *= 2;
+    }
+    std::vector<char> next(newCap);
+    if (inboundBytes_ > 0) {
+      const std::size_t first =
+        std::min(inboundBytes_, inboundRing_.size() - ringHead_);
+      std::memcpy(next.data(), inboundRing_.data() + ringHead_, first);
+      if (inboundBytes_ > first) {
+        std::memcpy(next.data() + first, inboundRing_.data(),
+                    inboundBytes_ - first);
+      }
+    }
+    inboundRing_ = std::move(next);
+    ringHead_ = 0;
+  }
+
+  const std::size_t cap = inboundRing_.size();
+  const std::size_t tail = (ringHead_ + inboundBytes_) % cap;
+  const std::size_t first = std::min(len, cap - tail);
+  std::memcpy(inboundRing_.data() + tail, data, first);
+  if (len > first) {
+    std::memcpy(inboundRing_.data(), data + first, len - first);
+  }
+  inboundBytes_ += len;
+}
 
 void RudpStream::syncReceiveWindow() {
   if (!closed_ && rudp()) {

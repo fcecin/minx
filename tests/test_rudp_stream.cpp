@@ -1669,4 +1669,104 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamDeferredZeroReadConcurrentReadAndPreBindPersi
   BOOST_TEST(std::string(buf3.data(), r3N) == msg2);
 }
 
+// Regression (Scan #2 H1 Piece A): RudpStream stores unread bytes in a single
+// growing circular std::vector<char> rather than std::deque<Bytes> (~1.3 KB
+// per message). Verify:
+// 1) 2,000 x 1-byte messages use <= 4 KB backing capacity (not ~2.6 MB).
+// 2) Wraparound reads/writes, growth while wrapped, scatter-buffer reads
+//    crossing the wrap boundary, and buffer release after draining a closed
+//    stream preserve every single byte in order.
+BOOST_AUTO_TEST_CASE(TestRudpStreamCircularRingSmallMessagesAndWraparound) {
+  boost::asio::io_context io;
+  auto stream = std::make_shared<RudpStream>(io.get_executor());
+
+  // 1) Feed 2,000 individual 1-byte messages directly into onReliableMessage.
+  std::string expected;
+  expected.reserve(2000);
+  for (int i = 0; i < 2000; ++i) {
+    char c = static_cast<char>('A' + (i % 26));
+    expected.push_back(c);
+    Bytes one;
+    one.push_back(c);
+    stream->onReliableMessage(one);
+  }
+  BOOST_REQUIRE_EQUAL(stream->available(), 2000u);
+  BOOST_TEST(stream->inboundCapacity() <= 4096u,
+             "Circular ring should stay <= 4 KB for 2000 1-byte msgs, got "
+               << stream->inboundCapacity());
+
+  // Read 1500 bytes (advancing ringHead_ to 1500 out of 2048).
+  std::string got;
+  auto readExact = [&](std::size_t n) {
+    std::string out(n, '\0');
+    std::size_t done = 0;
+    while (done < n) {
+      std::size_t gotNow = 0;
+      boost::system::error_code ec;
+      bool fired = false;
+      // Split across two scatter buffers to exercise multi-buffer copy.
+      const std::size_t rem = n - done;
+      const std::size_t half = rem / 2;
+      std::array<boost::asio::mutable_buffer, 2> bufs{
+        boost::asio::buffer(out.data() + done, half),
+        boost::asio::buffer(out.data() + done + half, rem - half),
+      };
+      stream->async_read_some(bufs, [&](boost::system::error_code e,
+                                        std::size_t k) {
+        ec = e;
+        gotNow = k;
+        fired = true;
+      });
+      drainAsio(io);
+      BOOST_REQUIRE(fired);
+      BOOST_REQUIRE(!ec);
+      BOOST_REQUIRE(gotNow > 0u);
+      done += gotNow;
+    }
+    return out;
+  };
+
+  got += readExact(1500);
+  BOOST_REQUIRE_EQUAL(stream->available(), 500u);
+
+  // 2) Append 1200 bytes -> wraps tail around end of the 2048-byte ring
+  //    (ringHead_ = 1500, tail = (1500 + 500) % 2048 = 2000 -> writes 48 at
+  //    [2000..2048) and 1152 at [0..1152), total 1700 <= 2048 without realloc!).
+  std::string batch2;
+  batch2.reserve(1200);
+  for (int i = 0; i < 1200; ++i) {
+    batch2.push_back(static_cast<char>('a' + (i % 26)));
+  }
+  expected += batch2;
+  {
+    Bytes b(batch2.begin(), batch2.end());
+    stream->onReliableMessage(b);
+  }
+  BOOST_REQUIRE_EQUAL(stream->available(), 1700u);
+  BOOST_TEST(stream->inboundCapacity() <= 2048u);
+
+  // 3) Now append 1000 more bytes WHILE wrapped -> triggers linearizing growth
+  //    from 2048 -> 4096 while preserving ringHead_..end + 0..tail byte order!
+  std::string batch3;
+  batch3.reserve(1000);
+  for (int i = 0; i < 1000; ++i) {
+    batch3.push_back(static_cast<char>('0' + (i % 10)));
+  }
+  expected += batch3;
+  {
+    Bytes b(batch3.begin(), batch3.end());
+    stream->onReliableMessage(b);
+  }
+  BOOST_REQUIRE_EQUAL(stream->available(), 2700u);
+  BOOST_TEST(stream->inboundCapacity() == 4096u);
+
+  // 4) Close stream with unread bytes still buffered, drain them all, and
+  //    verify backing memory is released once drained to 0.
+  stream->onClosed(Rudp::CloseReason::PEER_CLOSED);
+  got += readExact(2700);
+  BOOST_TEST(got == expected);
+  BOOST_TEST(stream->available() == 0u);
+  BOOST_TEST(stream->inboundCapacity() == 0u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

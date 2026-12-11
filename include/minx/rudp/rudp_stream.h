@@ -35,10 +35,10 @@
 #include <boost/system/error_code.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -97,6 +97,10 @@ public:
 
   std::size_t available() const noexcept { return inboundBytes_; }
 
+  std::size_t inboundCapacity() const noexcept {
+    return inboundRing_.capacity();
+  }
+
   // -----------------------------------------------------------------------
   // Asio AsyncStream concept
   // -----------------------------------------------------------------------
@@ -145,38 +149,28 @@ private:
     if (take == 0)
       return 0;
 
-    std::vector<boost::asio::const_buffer> slices;
-    std::size_t remaining = take;
-    std::size_t offset = frontOffset_;
-    for (const auto& chunk : inboundChunks_) {
-      if (remaining == 0)
-        break;
-      const std::size_t avail = chunk.size() - offset;
-      const std::size_t use = std::min(avail, remaining);
-      slices.emplace_back(chunk.data() + offset, use);
-      remaining -= use;
-      offset = 0;
-    }
-
+    const std::size_t cap = inboundRing_.size();
+    const std::size_t first = std::min(take, cap - ringHead_);
+    const std::size_t second = take - first;
+    const std::array<boost::asio::const_buffer, 2> slices{
+      boost::asio::const_buffer(inboundRing_.data() + ringHead_, first),
+      boost::asio::const_buffer(inboundRing_.data(), second),
+    };
     const std::size_t copied = boost::asio::buffer_copy(buffers, slices);
 
-    std::size_t toConsume = copied;
-    while (toConsume > 0 && !inboundChunks_.empty()) {
-      const std::size_t avail = inboundChunks_.front().size() - frontOffset_;
-      if (toConsume < avail) {
-        frontOffset_ += toConsume;
-        toConsume = 0;
-      } else {
-        toConsume -= avail;
-        inboundChunks_.pop_front();
-        frontOffset_ = 0;
+    ringHead_ = (ringHead_ + copied) % cap;
+    inboundBytes_ = (inboundBytes_ >= copied) ? (inboundBytes_ - copied) : 0;
+    if (inboundBytes_ == 0) {
+      ringHead_ = 0;
+      if (closed_) {
+        std::vector<char>().swap(inboundRing_);
       }
     }
-    inboundBytes_ = (inboundBytes_ >= copied) ? (inboundBytes_ - copied) : 0;
     syncReceiveWindow();
     return copied;
   }
 
+  void appendInbound(const char* data, std::size_t len);
   void syncReceiveWindow();
   void drainPendingWrite();
   void doClose(bool tearDownChannel);
@@ -256,8 +250,8 @@ private:
 
   executor_type ex_;
 
-  std::deque<Bytes> inboundChunks_;
-  std::size_t frontOffset_ = 0;
+  std::vector<char> inboundRing_;
+  std::size_t ringHead_ = 0;
   std::size_t inboundBytes_ = 0;
   std::size_t maxRecvBufferBytes_ = 0;
   std::function<void(boost::system::error_code)> pendingReader_;

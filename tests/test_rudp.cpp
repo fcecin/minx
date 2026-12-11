@@ -6254,4 +6254,79 @@ BOOST_AUTO_TEST_CASE(TestRudpAckPruningPreservesUnreportedAndPostSendRanges) {
   }
 }
 
+// Regression (Scan #2 H1 Piece B): a malicious peer that ignores our
+// advertised MAX_DATA and keeps streaming IN-ORDER reliable messages while the
+// receiving handler (e.g. a paused RudpStream) has its receive buffer full must
+// be terminated immediately with REORDER_BREACH / REORDER_CAP_BREACH instead of
+// growing receiver memory without bound.
+BOOST_AUTO_TEST_CASE(TestRudpEnforcesMaxDataAgainstInOrderOverflow) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0x6101;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+
+  cfg.rngSeed = 0x6102;
+  TestListener bobL;
+  // Simulate a paused RudpStream with a 2048-byte receive window.
+  struct PausedStreamHandler : TestChannelHandler {
+    size_t buffered = 0;
+    size_t cap = 2048;
+    void onOpened() override {
+      TestChannelHandler::onOpened();
+      rudp()->updateReceiveBuffer(peer(), channelId(), 0, cap);
+    }
+    void onReliableMessage(const Bytes& m) override {
+      TestChannelHandler::onReliableMessage(m);
+      buffered += m.size();
+      rudp()->updateReceiveBuffer(peer(), channelId(), buffered, cap);
+    }
+  };
+  std::shared_ptr<PausedStreamHandler> bobH;
+  bobL.handlerFactory = [&](const SockAddr&, uint32_t) {
+    bobH = std::make_shared<PausedStreamHandler>();
+    return bobH;
+  };
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41301), bA = makeAddr(41302);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  // Open channel with 1000-byte initial message (within 2048 window).
+  BOOST_REQUIRE(aliceL.push(alice, bA, 72, Bn('A', 1000), true));
+  alice.tick(now);
+  wire.deliverAll(now += 1'000);
+  BOOST_REQUIRE(bob.isEstablished(aA, 72));
+  BOOST_REQUIRE(bobH != nullptr);
+  BOOST_REQUIRE_EQUAL(bobH->buffered, 1000u);
+  const uint64_t tok = bob.sessionToken(aA, 72);
+  wire.clearQueue();
+
+  // Fill the remaining 1048 bytes of Bob's advertised 2048-byte window (msg 2).
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+               forgeChannelBody(72, tok, 0, 2, {{2, Bn('B', 1048)}}),
+               now += 1'000);
+  BOOST_REQUIRE(bob.isEstablished(aA, 72));
+  BOOST_REQUIRE_EQUAL(bobH->buffered, 2048u);
+  BOOST_TEST(bobL.abuses.empty());
+
+  // Malicious peer ignores MAX_DATA = 2048 and sends 1 more IN-ORDER byte (msg 3)!
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+               forgeChannelBody(72, tok, 0, 3, {{3, Bn('C', 1)}}),
+               now += 1'000);
+
+  // Must be closed immediately BEFORE delivering msg 3 to bobH!
+  BOOST_TEST(!bob.isEstablished(aA, 72));
+  BOOST_TEST(bob.channelCount(aA) == 0u);
+  BOOST_TEST(bobH->buffered == 2048u); // 2049th byte was NEVER delivered!
+  BOOST_REQUIRE(bobH->closed);
+  BOOST_REQUIRE(bobH->closedReason.has_value());
+  BOOST_TEST(static_cast<int>(*bobH->closedReason) ==
+             static_cast<int>(Rudp::CloseReason::REORDER_BREACH));
+  BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
+  BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
+             static_cast<int>(Rudp::AbuseSignal::REORDER_CAP_BREACH));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

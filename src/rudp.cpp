@@ -1886,6 +1886,10 @@ Rudp::ChannelState* Rudp::acceptPendingOpen(
     static_cast<uint64_t>(po.peerMaxAckDelayUnits) * ACK_DELAY_UNIT_US;
   cs->metrics.bytesReceived = po.openWireBytes + wireBytes;
   cs->metrics.bytesSent = po.acceptWireBytes;
+  // Seed lastAdvertisedMaxDataBytes with the credit Leg 2 HS_ACCEPT actually
+  // sent on the wire so monotonic MAX_DATA enforcement never retracts it.
+  cs->lastAdvertisedMaxDataBytes = static_cast<uint64_t>(
+    std::min<size_t>(config_.maxReorderBytesPerChannel, MAX_PACKET_SIZE));
   wireHandler(peer, channel_id, *cs, std::move(handler));
   if (cs->handshakeState == HandshakeState::CLOSED)
     return nullptr;
@@ -2525,9 +2529,13 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     cs->reorderBytes += msgBytes.size();
     cs->reorderBuf.emplace(msg_id, std::move(msgBytes));
 
+    const uint64_t rxDataLimit =
+      std::max(cs->lastAdvertisedMaxDataBytes, computeLocalMaxDataBytes(*cs));
     if (cs->reorderBuf.size() > config_.maxReorderMessagesPerChannel ||
-        cs->reorderBytes > config_.maxReorderBytesPerChannel) {
-      LOGDEBUG << "reorder cap breach — closing channel" << VAR(channel_id);
+        cs->reorderBytes > config_.maxReorderBytesPerChannel ||
+        cs->rxBytesDelivered + cs->reorderBytes > rxDataLimit) {
+      LOGDEBUG << "reorder / flow-control cap breach — closing channel"
+               << VAR(channel_id);
       cs->handshakeState = HandshakeState::CLOSED;
       cs->closeReason = CloseReason::REORDER_BREACH;
       reportAbuse(peer, channel_id, AbuseSignal::REORDER_CAP_BREACH);
