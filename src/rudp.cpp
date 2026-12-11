@@ -144,12 +144,13 @@ static Bytes readSliceBytes(ConstBuffer& buf, size_t len) {
 // ===========================================================================
 
 std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
-                                                 uint64_t nowUs) {
+                                                 uint64_t nowUs,
+                                                 uint32_t curOutPktNum) {
   if (pktNum < prunedFloor) {
     return {false, false};
   }
   if (ranges.empty()) {
-    ranges.emplace_back(pktNum, pktNum);
+    ranges.push_back(Range{pktNum, pktNum, curOutPktNum});
     largestPkt = pktNum;
     largestPktTimeUs = nowUs;
     return {true, false};
@@ -159,6 +160,7 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
   const uint64_t topHigh = ranges[0].second;
   if (static_cast<uint64_t>(pktNum) == topHigh + 1) {
     ranges[0].second = pktNum;
+    ranges[0].dirtyAtPkt = curOutPktNum;
     largestPkt = pktNum;
     largestPktTimeUs = nowUs;
     return {true, false};
@@ -166,7 +168,7 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
 
   // Jump ahead of highest seen → gap created.
   if (pktNum > ranges[0].second) {
-    ranges.insert(ranges.begin(), {pktNum, pktNum});
+    ranges.insert(ranges.begin(), Range{pktNum, pktNum, curOutPktNum});
     if (ranges.size() > MAX_TRACKED_RANGES) {
       ranges.resize(MAX_TRACKED_RANGES);
     }
@@ -183,15 +185,18 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
     }
     if (static_cast<uint64_t>(pktNum) == static_cast<uint64_t>(r.second) + 1) {
       r.second = pktNum;
+      r.dirtyAtPkt = curOutPktNum;
       // Merge with previous (higher) range if now adjacent.
       if (i > 0 && static_cast<uint64_t>(pktNum) + 1 == ranges[i - 1].first) {
         ranges[i - 1].first = r.first;
+        ranges[i - 1].dirtyAtPkt = curOutPktNum;
         ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
       }
       return {true, true};
     }
     if (r.first > 0 && pktNum == r.first - 1) {
       r.first = pktNum;
+      r.dirtyAtPkt = curOutPktNum;
       // Merge with next (lower) range if now adjacent.
       if (i + 1 < ranges.size() &&
           static_cast<uint64_t>(ranges[i + 1].second) + 1 == pktNum) {
@@ -202,7 +207,7 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
     }
     if (pktNum > r.second) {
       ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i),
-                    {pktNum, pktNum});
+                    Range{pktNum, pktNum, curOutPktNum});
       if (ranges.size() > MAX_TRACKED_RANGES) {
         ranges.resize(MAX_TRACKED_RANGES);
       }
@@ -212,22 +217,34 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
 
   // Below all tracked ranges.
   if (ranges.size() < MAX_TRACKED_RANGES) {
-    ranges.emplace_back(pktNum, pktNum);
+    ranges.push_back(Range{pktNum, pktNum, curOutPktNum});
     return {true, true};
   }
   return {false, false};
 }
 
-void Rudp::RxAckTracker::pruneBelow(uint32_t ackLargest) {
-  while (ranges.size() > 1 && ranges.back().second <= ackLargest) {
-    const uint32_t nextFloor =
-      (ranges.back().second < std::numeric_limits<uint32_t>::max())
-        ? (ranges.back().second + 1)
-        : ranges.back().second;
-    if (nextFloor > prunedFloor) {
-      prunedFloor = nextFloor;
+void Rudp::RxAckTracker::pruneAckedBy(uint32_t ackedOutPktNum,
+                                      uint32_t ackMinEncoded,
+                                      uint32_t ackLargest) {
+  // Always keep ranges[0] (the highest/active range). Sweep lower ranges from
+  // lowest to highest and erase only ranges that were completely covered by
+  // the wire ACK bounds [ackMinEncoded, ackLargest] and unmodified since
+  // `ackedOutPktNum` was serialized.
+  for (size_t i = ranges.size(); i-- > 1;) {
+    const auto& r = ranges[i];
+    if (r.dirtyAtPkt <= ackedOutPktNum && r.first >= ackMinEncoded &&
+        r.second <= ackLargest) {
+      if (i + 1 == ranges.size()) {
+        const uint32_t nextFloor =
+          (r.second < std::numeric_limits<uint32_t>::max())
+            ? (r.second + 1)
+            : r.second;
+        if (nextFloor > prunedFloor) {
+          prunedFloor = nextFloor;
+        }
+      }
+      ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
     }
-    ranges.pop_back();
   }
 }
 
@@ -2290,7 +2307,7 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
 
   // Record incoming packet number for our outbound ACK tracker.
   const auto [pktIsNew, pktOutOfOrderOrGap] =
-    cs->rxAck.record(pkt_num, currentTimeUs_);
+    cs->rxAck.record(pkt_num, currentTimeUs_, cs->nextPktNum);
 
   // Clamp peer's solid_ack to the highest message id actually transmitted so
   // a forged future solid_ack cannot drop unsent data or skip future pushes.
@@ -2327,8 +2344,6 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     uint64_t largestSentTimeUs = 0;
     uint32_t newlyAckedBytesTotal = 0;
     uint32_t largestNewlyAckedPkt = 0;
-    bool hasPruneAck = false;
-    uint32_t maxPruneAckLargest = 0;
 
     // Collect newly acknowledged packets (to feed CC cleanly in pkt order).
     struct AckedInfo {
@@ -2345,10 +2360,8 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
         const uint32_t pNum = it->first;
         const SentPacket& sp = it->second;
 
-        if (sp.hasAckForPrune &&
-            (!hasPruneAck || sp.ackLargest > maxPruneAckLargest)) {
-          hasPruneAck = true;
-          maxPruneAckLargest = sp.ackLargest;
+        if (sp.hasAckForPrune) {
+          cs->rxAck.pruneAckedBy(pNum, sp.ackMinEncoded, sp.ackLargest);
         }
 
         if (pNum == ackLargest) {
@@ -2385,10 +2398,6 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
         }
         it = cs->sentPackets.erase(it);
       }
-    }
-
-    if (hasPruneAck) {
-      cs->rxAck.pruneBelow(maxPruneAckLargest);
     }
 
     if (!cs->hasLargestAcked || ackLargest > cs->largestAckedPkt) {
@@ -2901,6 +2910,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   buf.put<uint32_t>(cs.solidAck);
   buf.put<uint8_t>(static_cast<uint8_t>(picked.size()));
 
+  uint32_t ackMinEncoded = 0;
   if (ackRangesToWrite > 0) {
     const uint32_t h0 = cs.rxAck.ranges[0].second;
     const uint32_t l0 = cs.rxAck.ranges[0].first;
@@ -2913,6 +2923,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
                          std::numeric_limits<uint16_t>::max()));
     const uint16_t firstLen = static_cast<uint16_t>(
       std::min<uint32_t>(h0 - l0, std::numeric_limits<uint16_t>::max()));
+    ackMinEncoded = h0 - firstLen;
     buf.put<uint32_t>(h0);
     buf.put<uint16_t>(delayUnits);
     buf.put<uint8_t>(static_cast<uint8_t>(ackRangesToWrite));
@@ -2926,6 +2937,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
       const uint16_t rLen = static_cast<uint16_t>(
         std::min<uint32_t>(curHigh - curLow,
                            std::numeric_limits<uint16_t>::max()));
+      ackMinEncoded = curHigh - rLen;
       buf.put<uint16_t>(gapMinus1);
       buf.put<uint16_t>(rLen);
     }
@@ -2959,11 +2971,10 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
     sp.wireBytes = wireSize;
     sp.ackEliciting = ackEliciting;
     sp.inFlight = inFlight;
-    if (ackRangesToWrite > 0 &&
-        (ackRangesToWrite == encodableRanges ||
-         ackRangesToWrite >= MAX_ACK_RANGES)) {
+    if (ackRangesToWrite > 0) {
       sp.hasAckForPrune = true;
       sp.ackLargest = cs.rxAck.ranges[0].second;
+      sp.ackMinEncoded = ackMinEncoded;
     }
     sp.msgIds = std::move(carriedIds);
     cs.sentPackets.emplace(pktNum, std::move(sp));

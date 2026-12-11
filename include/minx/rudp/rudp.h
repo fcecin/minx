@@ -445,6 +445,7 @@ private:
     bool inFlight = false;
     bool hasAckForPrune = false;
     uint32_t ackLargest = 0;
+    uint32_t ackMinEncoded = 0;
     std::vector<uint32_t> msgIds;
   };
 
@@ -452,7 +453,12 @@ private:
   // descending by high. O(1) fast path for in-order packets.
   struct RxAckTracker {
     static constexpr size_t MAX_TRACKED_RANGES = 64;
-    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    struct Range {
+      uint32_t first = 0;
+      uint32_t second = 0;
+      uint32_t dirtyAtPkt = 0; // outbound nextPktNum when range last grew/merged
+    };
+    std::vector<Range> ranges;
     uint32_t largestPkt = 0;
     uint64_t largestPktTimeUs = 0;
     uint32_t prunedFloor = 0; // pktNums < prunedFloor already ACKed-of-ACKed
@@ -460,10 +466,13 @@ private:
     bool empty() const noexcept { return ranges.empty(); }
     bool hasGap() const noexcept { return ranges.size() > 1; }
     // Returns {isNewPacket, isOutOfOrderOrGap}.
-    std::pair<bool, bool> record(uint32_t pktNum, uint64_t nowUs);
-    // Prune lower ACK ranges whose packets were already reported in an ACK
-    // frame acknowledged by the peer (RFC 9000 §13.2.4).
-    void pruneBelow(uint32_t ackLargest);
+    std::pair<bool, bool> record(uint32_t pktNum, uint64_t nowUs,
+                                 uint32_t curOutPktNum);
+    // Prune lower ACK ranges whose packets were actually encoded in outbound
+    // packet `ackedOutPktNum` (wire bounds [ackMinEncoded, ackLargest]) and
+    // unchanged since that packet was sent (RFC 9000 §13.2.4).
+    void pruneAckedBy(uint32_t ackedOutPktNum, uint32_t ackMinEncoded,
+                      uint32_t ackLargest);
   };
 
   struct ChannelState {

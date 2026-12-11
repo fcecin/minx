@@ -6062,4 +6062,196 @@ BOOST_AUTO_TEST_CASE(TestRudpPtoProbesDoNotDefeatIdleGcOnRejectedIdleOpen) {
   BOOST_TEST(wire.queue.empty());
 }
 
+// Regression (Scan #2 L5): ACK-range pruning must only prune lower ranges that
+// were ACTUALLY encoded in the acknowledged outbound packet and unmodified
+// since that packet was sent — never pruning (a) delayed out-of-order packets
+// that arrived after the ACKed packet was sent, nor (b) ranges beyond the
+// MAX_ACK_RANGES (16) wire cap.
+BOOST_AUTO_TEST_CASE(TestRudpAckPruningPreservesUnreportedAndPostSendRanges) {
+  auto parseChannelPktNumAndAckRanges =
+    [](const minx::Bytes& wirePkt)
+      -> std::pair<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> {
+    minx::ConstBuffer buf(wirePkt);
+    buf.setReadPos(MinxStdExtensions::KEY_SIZE);
+    (void)buf.get<uint32_t>(); // channel_id
+    (void)buf.get<uint64_t>(); // session_token
+    const uint32_t pktNum = buf.get<uint32_t>();
+    const uint8_t flags = buf.get<uint8_t>();
+    (void)buf.get<uint64_t>(); // max_data
+    (void)buf.get<uint16_t>(); // rwnd_msgs
+    (void)buf.get<uint32_t>(); // solid_ack
+    (void)buf.get<uint8_t>();  // reliable_count
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    if ((flags & Rudp::FLAG_HAS_ACK) == 0)
+      return {pktNum, out};
+    const uint32_t ackLargest = buf.get<uint32_t>();
+    (void)buf.get<uint16_t>(); // delayUnits
+    const uint8_t count = buf.get<uint8_t>();
+    const uint16_t firstLen = buf.get<uint16_t>();
+    uint32_t low = ackLargest - firstLen;
+    out.emplace_back(low, ackLargest);
+    uint32_t cursor = low;
+    for (uint8_t i = 1; i < count; ++i) {
+      const uint16_t gapMinus1 = buf.get<uint16_t>();
+      const uint16_t rLen = buf.get<uint16_t>();
+      const uint32_t high = cursor - static_cast<uint32_t>(gapMinus1) - 2;
+      const uint32_t rLow = high - rLen;
+      out.emplace_back(rLow, high);
+      cursor = rLow;
+    }
+    return {pktNum, out};
+  };
+
+  auto forgeProbeWithAck = [](uint32_t cid, uint64_t tok, uint32_t pktNum,
+                              uint32_t ackPktNum) -> minx::Bytes {
+    minx::Bytes out;
+    out.resize(out.max_size());
+    minx::Buffer buf(out);
+    buf.put<uint32_t>(cid);
+    buf.put<uint64_t>(tok);
+    buf.put<uint32_t>(pktNum);
+    buf.put<uint8_t>(Rudp::FLAG_HAS_ACK | Rudp::FLAG_ACK_ELICITING |
+                     Rudp::FLAG_PROBE);
+    buf.put<uint64_t>(2 * 1024 * 1024);
+    buf.put<uint16_t>(1024);
+    buf.put<uint32_t>(0);
+    buf.put<uint8_t>(0);
+    buf.put<uint32_t>(ackPktNum); // ackLargest
+    buf.put<uint16_t>(0);         // ackDelay
+    buf.put<uint8_t>(1);          // ackRangeCount
+    buf.put<uint16_t>(0);         // firstRangeLen = 0 (single pkt ackPktNum)
+    out.resize(buf.getSize());
+    appendCrcTrailer(Rudp::KEY_V1_CHANNEL, out);
+    return out;
+  };
+
+  auto containsPkt = [](const std::vector<std::pair<uint32_t, uint32_t>>& rs,
+                        uint32_t p) {
+    for (auto [lo, hi] : rs) {
+      if (p >= lo && p <= hi)
+        return true;
+    }
+    return false;
+  };
+
+  // Part A: delayed packet arriving AFTER outbound ACK packet P was sent must
+  // NOT be pruned when P is ACKed.
+  {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0x5101;
+    TestListener aliceL, bobL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0x5102;
+    Rudp bob(&bobL, cfg);
+    const SockAddr aA = makeAddr(41281), bA = makeAddr(41282);
+    FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+    uint64_t now = 10'000;
+    BOOST_REQUIRE(aliceL.push(alice, bA, 70, B("init"), true));
+    alice.tick(now);
+    wire.deliverAll(now);
+    BOOST_REQUIRE(bob.isEstablished(aA, 70));
+    const uint64_t tok = bob.sessionToken(aA, 70);
+    wire.clearQueue();
+
+    // Inject out-of-order pkt 10 and pkt 20 into Bob -> ranges: [20,20],[10,10],[1,1]
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                 forgeChannelBody(70, tok, 0, 10, {}), now += 1'000);
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                 forgeChannelBody(70, tok, 0, 20, {}), now += 1'000);
+    wire.clearQueue();
+
+    // Bob sends ack-eliciting packet P carrying ACK for [20,20],[10,10],[1,1].
+    BOOST_REQUIRE(bob.push(aA, 70, B("ack-carrier"), true));
+    bob.flush();
+    BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+    const auto [bobPktP, ackRangesInP] =
+      parseChannelPktNumAndAckRanges(wire.queue.front().bytes);
+    BOOST_REQUIRE(containsPkt(ackRangesInP, 20));
+    BOOST_REQUIRE(containsPkt(ackRangesInP, 10));
+    BOOST_REQUIRE(containsPkt(ackRangesInP, 1));
+    BOOST_REQUIRE(!containsPkt(ackRangesInP, 15));
+    wire.clearQueue();
+
+    // Delayed packet 15 arrives at Bob AFTER P was already sent!
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                 forgeChannelBody(70, tok, 0, 15, {}), now += 1'000);
+    wire.clearQueue();
+
+    // Alice sends pkt 21 ACKing Bob's packet P (triggering pruneAckedBy + fresh ACK).
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                 forgeProbeWithAck(70, tok, 21, bobPktP), now += 1'000);
+    BOOST_REQUIRE(!wire.queue.empty());
+    const auto [_, rangesAfter] =
+      parseChannelPktNumAndAckRanges(wire.queue.back().bytes);
+
+    // [10,10] and [1,1] were encoded in P -> pruned; [15,15] arrived AFTER P -> KEPT!
+    BOOST_TEST(containsPkt(rangesAfter, 21));
+    BOOST_TEST(containsPkt(rangesAfter, 20));
+    BOOST_TEST(containsPkt(rangesAfter, 15));
+    BOOST_TEST(!containsPkt(rangesAfter, 10));
+    BOOST_TEST(!containsPkt(rangesAfter, 1));
+  }
+
+  // Part B: when > MAX_ACK_RANGES (16) disjoint ranges exist, ACKing an
+  // outbound packet P that only encoded the top 16 ranges must NOT prune the
+  // unencoded lower ranges.
+  {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0x5201;
+    TestListener aliceL, bobL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0x5202;
+    Rudp bob(&bobL, cfg);
+    const SockAddr aA = makeAddr(41291), bA = makeAddr(41292);
+    FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+    uint64_t now = 10'000;
+    BOOST_REQUIRE(aliceL.push(alice, bA, 71, B("init"), true));
+    alice.tick(now);
+    wire.deliverAll(now);
+    BOOST_REQUIRE(bob.isEstablished(aA, 71));
+    const uint64_t tok = bob.sessionToken(aA, 71);
+    wire.clearQueue();
+
+    // Inject 20 disjoint even pkt_nums: 10, 12, 14, ..., 48.
+    for (uint32_t p = 10; p <= 48; p += 2) {
+      bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                   forgeChannelBody(71, tok, 0, p, {}), now += 100);
+    }
+    wire.clearQueue();
+
+    // Bob emits ack-eliciting packet P encoding ONLY top 16 ranges: 48 down to 18.
+    BOOST_REQUIRE(bob.push(aA, 71, B("top16"), true));
+    bob.flush();
+    BOOST_REQUIRE(!wire.queue.empty());
+    const auto [bobPktP, ackRangesInP] =
+      parseChannelPktNumAndAckRanges(wire.queue.back().bytes);
+    BOOST_REQUIRE_EQUAL(ackRangesInP.size(), Rudp::MAX_ACK_RANGES);
+    BOOST_REQUIRE(containsPkt(ackRangesInP, 48));
+    BOOST_REQUIRE(containsPkt(ackRangesInP, 18));
+    BOOST_REQUIRE(!containsPkt(ackRangesInP, 16));
+    wire.clearQueue();
+
+    // Alice sends pkt 49 ACKing Bob's packet P.
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL,
+                 forgeProbeWithAck(71, tok, 49, bobPktP), now += 1'000);
+    BOOST_REQUIRE(!wire.queue.empty());
+    const auto [_, rangesAfter] =
+      parseChannelPktNumAndAckRanges(wire.queue.back().bytes);
+
+    // Encoded ranges 46..18 were pruned, while unencoded 16, 14, 12, 10 survive!
+    BOOST_TEST(containsPkt(rangesAfter, 49));
+    BOOST_TEST(containsPkt(rangesAfter, 48));
+    BOOST_TEST(!containsPkt(rangesAfter, 46));
+    BOOST_TEST(!containsPkt(rangesAfter, 18));
+    BOOST_TEST(containsPkt(rangesAfter, 16));
+    BOOST_TEST(containsPkt(rangesAfter, 14));
+    BOOST_TEST(containsPkt(rangesAfter, 12));
+    BOOST_TEST(containsPkt(rangesAfter, 10));
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
