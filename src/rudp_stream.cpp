@@ -137,7 +137,7 @@ void RudpStream::closeAfterDrain() {
 void RudpStream::detach() { doClose(/*tearDownChannel=*/false); }
 
 void RudpStream::setPersistent(bool persistent) {
-  if (rudp())
+  if (!closed_ && rudp())
     rudp()->setChannelPersistent(peer(), channelId(), persistent);
 }
 

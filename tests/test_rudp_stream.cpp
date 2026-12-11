@@ -1429,4 +1429,49 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamPeerCloseKeepsUnreadBytes) {
   BOOST_TEST(ec2 == boost::asio::error::eof);
 }
 
+// Regression (M8): a RudpStream surviving ~Rudp() must have rudp() nulled out
+// and safely handle subsequent setPersistent()/shutdown()/close()/write calls
+// without dereferencing the destroyed Rudp.
+BOOST_AUTO_TEST_CASE(TestRudpStreamSurvivingRudpDestructionIsSafe) {
+  struct InspectStream : RudpStream {
+    using RudpStream::RudpStream;
+    Rudp* rawRudp() const noexcept { return rudp(); }
+  };
+  boost::asio::io_context io;
+  auto stream = std::make_shared<InspectStream>(io.get_executor());
+  const SockAddr peer = makeAddr(11280);
+
+  {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0xA23CE;
+    StreamSideListener listener;
+    Rudp rudp(&listener, cfg);
+    BOOST_REQUIRE(rudp.registerChannel(peer, 1, stream));
+    BOOST_REQUIRE(stream->is_open());
+    BOOST_REQUIRE(stream->rawRudp() == &rudp);
+  } // ~Rudp() runs while `stream` is still alive!
+
+  BOOST_TEST(stream->rawRudp() == nullptr);
+
+  // Subsequent operations on the surviving stream must not touch freed Rudp.
+  stream->setPersistent(true);
+  stream->setMaxReceiveBufferBytes(4096);
+  stream->shutdown(std::chrono::seconds(1));
+  stream->close();
+  BOOST_TEST(!stream->is_open());
+
+  std::string payload = "after-dtor";
+  boost::system::error_code ec;
+  bool done = false;
+  stream->async_write_some(boost::asio::buffer(payload),
+                           [&](boost::system::error_code e, std::size_t) {
+                             ec = e;
+                             done = true;
+                           });
+  drainAsio(io);
+  BOOST_REQUIRE(done);
+  BOOST_TEST(ec == boost::asio::error::eof);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -327,7 +327,20 @@ Rudp::Rudp(Listener* listener, RudpConfig config, Minx* minx)
            << VAR(HEXU64(KEY_V1_CHANNEL)) << VAR(baseTickIntervalUs_);
 }
 
-Rudp::~Rudp() { LOGTRACE << "~Rudp"; }
+Rudp::~Rudp() {
+  LOGTRACE << "~Rudp";
+  // Clear rudp_ on any remaining handlers so surviving shared_ptr holders
+  // cannot dereference a dangling Rudp*, without firing user callbacks
+  // during destruction (callers may have already destroyed callback state).
+  for (auto& [_, peerState] : peers_) {
+    for (auto& [__, cs] : peerState.channels) {
+      if (cs.handler) {
+        cs.handler->rudp_ = nullptr;
+      }
+    }
+  }
+  peers_.clear();
+}
 
 // ===========================================================================
 // Inspection helpers
@@ -503,8 +516,11 @@ void Rudp::notifyClosed(ClosedChannel&& closed) {
     closedObserver_(closed.peer, closed.channelId, closed.metrics);
   }
   if (closed.handler) {
-    DepthGuard g(dispatchDepth_);
-    closed.handler->onClosed(closed.reason);
+    {
+      DepthGuard g(dispatchDepth_);
+      closed.handler->onClosed(closed.reason);
+    }
+    closed.handler->rudp_ = nullptr;
   }
 }
 
