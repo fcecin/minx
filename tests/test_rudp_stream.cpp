@@ -21,6 +21,7 @@
 #include <minx/types.h>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/udp.hpp>
 #include <boost/endian/conversion.hpp>
@@ -1526,6 +1527,146 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamDetachRestoresReceiveWindow) {
              "Detaching RudpStream must reopen channel receive window ("
                << stAfter->peerMaxDataBytes << " vs "
                << stBefore->peerMaxDataBytes << ")");
+}
+
+// Regression (H6 + M6 + L4):
+// 1) async_read_some / async_write_some forward buffers by value into
+//    boost::asio::async_initiate so boost::asio::deferred works safely even
+//    when the caller passes a temporary buffer sequence.
+// 2) 0-byte async_read_some completes immediately with (ec{}, 0).
+// 3) Starting a second async_read_some while one is pending aborts the prior
+//    reader with operation_aborted (never silently dropping it) and arms the
+//    new reader.
+// 4) setPersistent(true) called before bind/onOpened takes effect once bound.
+BOOST_AUTO_TEST_CASE(TestRudpStreamDeferredZeroReadConcurrentReadAndPreBindPersistent) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.channelInactivityTimeout = std::chrono::milliseconds(50);
+  cfg.rngSeed = 0xA25CE;
+  StreamSideListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xC5B;
+  StreamSideListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(11300), bA = makeAddr(11301);
+  StreamWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  boost::asio::io_context io;
+  auto aliceStream = std::make_shared<RudpStream>(io.get_executor());
+  auto bobStream = std::make_shared<RudpStream>(io.get_executor());
+  // Set persistent BEFORE bindStreams / onOpened on both outbound & inbound!
+  aliceStream->setPersistent(true);
+  bobStream->setPersistent(true);
+  wire.bindStreams(aliceStream, bobStream, 1);
+
+  uint64_t now = 1000;
+  establish(io, alice, bob, wire, now, aA, 1);
+
+  // Advance well past channelInactivityTimeout (50ms): both channels must
+  // survive idle GC because pre-bind setPersistent(true) was applied in onOpened().
+  now += 500'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_TEST(alice.isEstablished(bA, 1));
+  BOOST_TEST(bob.isEstablished(aA, 1));
+
+  // 0-byte read completes immediately with (ec{}, 0) even with no buffered data.
+  {
+    boost::system::error_code zec = boost::asio::error::eof;
+    std::size_t zn = 99;
+    bool zdone = false;
+    bobStream->async_read_some(
+      boost::asio::mutable_buffer(nullptr, 0),
+      [&](boost::system::error_code ec, std::size_t n) {
+        zec = ec;
+        zn = n;
+        zdone = true;
+      });
+    drainAsio(io);
+    BOOST_REQUIRE(zdone);
+    BOOST_TEST(!zec);
+    BOOST_CHECK_EQUAL(zn, 0u);
+  }
+
+  // Superseding read: first pending reader completes with operation_aborted
+  // (never silently dropped) and second reader receives the next bytes.
+  std::array<char, 32> buf1{}, buf2{};
+  bool r1Done = false, r2Done = false;
+  boost::system::error_code r1Ec, r2Ec;
+  std::size_t r2N = 0;
+  bobStream->async_read_some(
+    boost::asio::buffer(buf1),
+    [&](boost::system::error_code ec, std::size_t) {
+      r1Ec = ec;
+      r1Done = true;
+    });
+  bobStream->async_read_some(
+    boost::asio::buffer(buf2),
+    [&](boost::system::error_code ec, std::size_t n) {
+      r2Ec = ec;
+      r2N = n;
+      r2Done = true;
+    });
+  drainAsio(io);
+  BOOST_REQUIRE(r1Done);
+  BOOST_TEST(r1Ec == boost::asio::error::operation_aborted);
+  BOOST_TEST(!r2Done);
+
+  // Deferred write & deferred read constructed from temporary buffer sequences
+  // (returned out of helper lambdas so the temporary buffer sequence objects
+  // are destroyed before the deferred ops are invoked!).
+  const std::string msg = "deferred-payload";
+  auto makeDeferredWrite = [&]() {
+    auto tmpSeq = std::array<boost::asio::const_buffer, 2>{
+      boost::asio::buffer(msg.data(), 8),
+      boost::asio::buffer(msg.data() + 8, msg.size() - 8)};
+    return aliceStream->async_write_some(tmpSeq, boost::asio::deferred);
+  };
+  auto deferredWriteOp = makeDeferredWrite();
+  bool wDone = false;
+  boost::system::error_code wEc;
+  std::size_t wN = 0;
+  std::move(deferredWriteOp)([&](boost::system::error_code ec, std::size_t n) {
+    wEc = ec;
+    wN = n;
+    wDone = true;
+  });
+  step(io, alice, bob, wire, now += 1000);
+  BOOST_REQUIRE(wDone);
+  BOOST_TEST(!wEc);
+  BOOST_CHECK_EQUAL(wN, msg.size());
+
+  // Second reader received the deferred write!
+  BOOST_REQUIRE(r2Done);
+  BOOST_TEST(!r2Ec);
+  BOOST_REQUIRE_EQUAL(r2N, msg.size());
+  BOOST_TEST(std::string(buf2.data(), r2N) == msg);
+
+  // Also test deferred read from a temporary buffer sequence!
+  std::array<char, 32> buf3{};
+  auto makeDeferredRead = [&]() {
+    auto tmpSeq = std::array<boost::asio::mutable_buffer, 1>{
+      boost::asio::buffer(buf3)};
+    return bobStream->async_read_some(tmpSeq, boost::asio::deferred);
+  };
+  auto deferredReadOp = makeDeferredRead();
+  bool r3Done = false;
+  boost::system::error_code r3Ec;
+  std::size_t r3N = 0;
+  std::move(deferredReadOp)([&](boost::system::error_code ec, std::size_t n) {
+    r3Ec = ec;
+    r3N = n;
+    r3Done = true;
+  });
+  const std::string msg2 = "second";
+  aliceStream->async_write_some(boost::asio::buffer(msg2),
+                                [](boost::system::error_code, std::size_t) {});
+  step(io, alice, bob, wire, now += 1000);
+  BOOST_REQUIRE(r3Done);
+  BOOST_TEST(!r3Ec);
+  BOOST_REQUIRE_EQUAL(r3N, msg2.size());
+  BOOST_TEST(std::string(buf3.data(), r3N) == msg2);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

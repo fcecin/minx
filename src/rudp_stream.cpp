@@ -24,6 +24,9 @@ void RudpStream::onOpened() {
   LOGTRACE << "onOpened" << VAR(channelId());
   if (closed_)
     return;
+  if (persistent_ && rudp()) {
+    rudp()->setChannelPersistent(peer(), channelId(), true);
+  }
   // Inform Rudp of any custom receive-buffer cap before HS_OPEN / HS_ACCEPT
   // is serialized on the wire.
   syncReceiveWindow();
@@ -137,8 +140,9 @@ void RudpStream::closeAfterDrain() {
 void RudpStream::detach() { doClose(/*tearDownChannel=*/false); }
 
 void RudpStream::setPersistent(bool persistent) {
+  persistent_ = persistent;
   if (!closed_ && rudp())
-    rudp()->setChannelPersistent(peer(), channelId(), persistent);
+    rudp()->setChannelPersistent(peer(), channelId(), persistent_);
 }
 
 void RudpStream::doClose(bool tearDownChannel) {

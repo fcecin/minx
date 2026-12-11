@@ -108,10 +108,10 @@ public:
                        ReadHandler&& handler) {
     return boost::asio::async_initiate<
       ReadHandler, void(boost::system::error_code, std::size_t)>(
-      [this, &buffers](auto&& h) {
-        startRead(buffers, std::forward<decltype(h)>(h));
+      [this](auto&& h, const MutableBufferSequence& bufs) {
+        startRead(bufs, std::forward<decltype(h)>(h));
       },
-      handler);
+      handler, buffers);
   }
 
   template <typename ConstBufferSequence, typename WriteHandler>
@@ -119,10 +119,10 @@ public:
                         WriteHandler&& handler) {
     return boost::asio::async_initiate<
       WriteHandler, void(boost::system::error_code, std::size_t)>(
-      [this, &buffers](auto&& h) {
-        startWrite(buffers, std::forward<decltype(h)>(h));
+      [this](auto&& h, const ConstBufferSequence& bufs) {
+        startWrite(bufs, std::forward<decltype(h)>(h));
       },
-      handler);
+      handler, buffers);
   }
 
 private:
@@ -187,6 +187,19 @@ private:
   template <typename MutableBufferSequence, typename Handler>
   void startRead(const MutableBufferSequence& buffers, Handler&& handler) {
     auto erased = eraseHandler(std::forward<Handler>(handler));
+
+    if (boost::asio::buffer_size(buffers) == 0) {
+      postRead(std::move(erased), 0);
+      return;
+    }
+
+    if (pendingReader_) {
+      // Replace any abandoned/superseded read cleanly by aborting the prior
+      // handler instead of silently dropping it.
+      auto prev = std::move(pendingReader_);
+      pendingReader_ = nullptr;
+      prev(boost::asio::error::operation_aborted);
+    }
 
     if (inboundBytes_ > 0) {
       const std::size_t copied = drainToBuffers(buffers);
@@ -262,6 +275,7 @@ private:
 
   bool established_ = false;
   bool pushedBytes_ = false;
+  bool persistent_ = false;
 
   void closeAfterDrain();
 };
