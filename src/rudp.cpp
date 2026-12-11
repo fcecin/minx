@@ -418,8 +418,9 @@ bool Rudp::registerChannel(const SockAddr& peer, uint32_t channel_id,
   }
   wireHandler(peer, channel_id, *cs, std::move(handler));
   if (cs->handshakeState == HandshakeState::CLOSED) {
-    destroyChannel(peer, channel_id, *cs, cs->closeReason);
-    eraseChannelSilent(peer, channel_id);
+    if (dispatchDepth_ == 0) {
+      eraseAndNotifyChannel(peer, channel_id, cs->closeReason);
+    }
     return true;
   }
   cs->weInitiated = true;
@@ -449,7 +450,10 @@ void Rudp::reportAbuse(const SockAddr& peer, uint32_t channel_id,
       (void)minx_->checkSpam(peer.address(), /*alsoUpdate=*/true);
     }
   }
-  listener_->onAbuse(peer, channel_id, signal);
+  {
+    DepthGuard g(dispatchDepth_);
+    listener_->onAbuse(peer, channel_id, signal);
+  }
 }
 
 size_t Rudp::channelBufferBytes(const ChannelState& cs) const {
@@ -478,21 +482,46 @@ void Rudp::updateMemoryIntegral(ChannelState& cs) {
   }
 }
 
-void Rudp::destroyChannel(const SockAddr& peer, uint32_t channel_id,
-                          ChannelState& cs, CloseReason reason) {
+Rudp::ClosedChannel Rudp::detachChannel(const SockAddr& peer,
+                                        uint32_t channel_id, ChannelState& cs,
+                                        CloseReason reason) {
   updateMemoryIntegral(cs);
+  ClosedChannel closed;
+  closed.peer = peer;
+  closed.channelId = channel_id;
+  closed.metrics = cs.metrics;
+  closed.handler = std::move(cs.handler);
+  closed.reason = reason;
+  cs.handler.reset();
+  cs.handlerEstablished = false;
+  return closed;
+}
+
+void Rudp::notifyClosed(ClosedChannel&& closed) {
   if (closedObserver_) {
     DepthGuard g(dispatchDepth_);
-    closedObserver_(peer, channel_id, cs.metrics);
+    closedObserver_(closed.peer, closed.channelId, closed.metrics);
   }
-  if (auto handler = std::move(cs.handler)) {
-    cs.handler.reset();
-    cs.handlerEstablished = false;
-    {
-      DepthGuard g(dispatchDepth_);
-      handler->onClosed(reason);
-    }
+  if (closed.handler) {
+    DepthGuard g(dispatchDepth_);
+    closed.handler->onClosed(closed.reason);
   }
+}
+
+void Rudp::eraseAndNotifyChannel(const SockAddr& peer, uint32_t channel_id,
+                                 CloseReason reason) {
+  auto pit = peers_.find(peer);
+  if (pit == peers_.end())
+    return;
+  auto cit = pit->second.channels.find(channel_id);
+  if (cit == pit->second.channels.end())
+    return;
+  auto closed = detachChannel(peer, channel_id, cit->second, reason);
+  pit->second.channels.erase(cit);
+  if (pit->second.channels.empty()) {
+    peers_.erase(pit);
+  }
+  notifyClosed(std::move(closed));
 }
 
 std::ostream& operator<<(std::ostream& os, Rudp::CloseReason r) {
@@ -543,6 +572,8 @@ void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
   if (cit == peerState.channels.end())
     return;
   ChannelState& cs = cit->second;
+  if (cs.handshakeState == HandshakeState::CLOSED)
+    return;
 
   if (timeout.count() > 0 &&
       cs.handshakeState == HandshakeState::ESTABLISHED && !cs.closeOnDrain) {
@@ -557,27 +588,25 @@ void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
   }
 
   LOGTRACE << "closeChannel" << SVAR(peer) << VAR(channel_id) << VAR(reason);
-  if (cs.handshakeState == HandshakeState::ESTABLISHED) {
+  const bool wasEstablished = (cs.handshakeState == HandshakeState::ESTABLISHED);
+  cs.handshakeState = HandshakeState::CLOSED;
+  cs.closeReason = reason;
+  if (wasEstablished) {
     emitHandshakeClose(peer, channel_id, cs);
   }
 
   if (dispatchDepth_ > 0) {
-    cs.handshakeState = HandshakeState::CLOSED;
-    cs.closeReason = reason;
     return;
   }
 
-  destroyChannel(peer, channel_id, cs, reason);
-  peerState.channels.erase(cit);
-  if (peerState.channels.empty()) {
-    peers_.erase(pit);
-  }
+  reapClosedChannelIfNeeded(peer, channel_id);
 }
 
 size_t Rudp::gc(std::chrono::microseconds idleThreshold) {
   const uint64_t thresholdUs = static_cast<uint64_t>(idleThreshold.count());
   size_t evicted = 0;
   const bool reentrant = dispatchDepth_ > 0;
+  std::vector<ClosedChannel> toNotify;
 
   for (auto pit = peers_.begin(); pit != peers_.end();) {
     auto& peerState = pit->second;
@@ -598,7 +627,8 @@ size_t Rudp::gc(std::chrono::microseconds idleThreshold) {
           ++evicted;
           ++cit;
         } else {
-          destroyChannel(pit->first, cit->first, cs, CloseReason::IDLE);
+          toNotify.push_back(
+            detachChannel(pit->first, cit->first, cs, CloseReason::IDLE));
           cit = peerState.channels.erase(cit);
           ++evicted;
         }
@@ -612,6 +642,10 @@ size_t Rudp::gc(std::chrono::microseconds idleThreshold) {
     } else {
       ++pit;
     }
+  }
+
+  for (auto& closed : toNotify) {
+    notifyClosed(std::move(closed));
   }
   return evicted;
 }
@@ -639,6 +673,9 @@ void Rudp::updateReceiveBuffer(const SockAddr& peer, uint32_t channel_id,
 
   if (cs->handshakeState == HandshakeState::ESTABLISHED) {
     maybeEmitWindowUpdate(peer, channel_id, *cs);
+    if (dispatchDepth_ == 0 && cs->handshakeState == HandshakeState::CLOSED) {
+      reapClosedChannelIfNeeded(peer, channel_id);
+    }
   }
 }
 
@@ -1229,8 +1266,8 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
     return false;
   }
   ChannelState* cs = findChannel(peer, channel_id);
-  if (!cs) {
-    LOGDEBUG << "push reject: channel not registered" << SVAR(peer)
+  if (!cs || cs->handshakeState == HandshakeState::CLOSED) {
+    LOGDEBUG << "push reject: channel not registered or closed" << SVAR(peer)
              << VAR(channel_id);
     return false;
   }
@@ -1357,11 +1394,12 @@ void Rudp::reapClosedChannelIfNeeded(const SockAddr& peer,
   if (cit->second.handshakeState != HandshakeState::CLOSED)
     return;
   const CloseReason reason = cit->second.closeReason;
-  destroyChannel(peer, channel_id, cit->second, reason);
+  auto closed = detachChannel(peer, channel_id, cit->second, reason);
   pit->second.channels.erase(cit);
   if (pit->second.channels.empty()) {
     peers_.erase(pit);
   }
+  notifyClosed(std::move(closed));
 }
 
 bool Rudp::checkChannelDrainClose(const SockAddr& peer, uint32_t channel_id,
@@ -1373,11 +1411,12 @@ bool Rudp::checkChannelDrainClose(const SockAddr& peer, uint32_t channel_id,
   if (!drained && !timedOut)
     return false;
 
-  if (cs.handshakeState == HandshakeState::ESTABLISHED) {
-    emitHandshakeClose(peer, channel_id, cs);
-  }
+  const bool wasEstablished = (cs.handshakeState == HandshakeState::ESTABLISHED);
   cs.handshakeState = HandshakeState::CLOSED;
   cs.closeReason = cs.closeOnDrainReason;
+  if (wasEstablished) {
+    emitHandshakeClose(peer, channel_id, cs);
+  }
   LOGTRACE << "closeOnDrain fired" << SVAR(peer) << VAR(channel_id)
            << VAR(drained) << VAR(timedOut);
   return true;
@@ -1386,21 +1425,29 @@ bool Rudp::checkChannelDrainClose(const SockAddr& peer, uint32_t channel_id,
 void Rudp::flush() {
   if (dispatchDepth_ > 0)
     return;
-  for (auto& [peerAddr, peerState] : peers_) {
-    for (auto& [channel_id, cs] : peerState.channels) {
-      if (cs.handshakeState == HandshakeState::OPEN_SENT) {
-        if (!cs.hasFirstHandshakeSent) {
-          cs.hasFirstHandshakeSent = true;
-          cs.firstHandshakeSentUs = currentTimeUs_;
-          cs.firstHandshakeClockValid = clockInitialized_;
-          cs.lastHandshakeAttemptUs = currentTimeUs_;
-          emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
-        }
-      } else if (cs.handshakeState == HandshakeState::ESTABLISHED) {
-        driveChannelSend(peerAddr, channel_id, cs, MAX_PACKETS_PER_EMIT,
-                         /*ignorePacing=*/true);
-      }
+  std::vector<std::pair<SockAddr, uint32_t>> keys;
+  for (const auto& [peerAddr, peerState] : peers_) {
+    for (const auto& [channel_id, _] : peerState.channels) {
+      keys.emplace_back(peerAddr, channel_id);
     }
+  }
+  for (const auto& [peerAddr, channel_id] : keys) {
+    ChannelState* cs = findChannel(peerAddr, channel_id);
+    if (!cs)
+      continue;
+    if (cs->handshakeState == HandshakeState::OPEN_SENT) {
+      if (!cs->hasFirstHandshakeSent) {
+        cs->hasFirstHandshakeSent = true;
+        cs->firstHandshakeSentUs = currentTimeUs_;
+        cs->firstHandshakeClockValid = clockInitialized_;
+        cs->lastHandshakeAttemptUs = currentTimeUs_;
+        emitHandshake(peerAddr, channel_id, *cs, HS_OPEN);
+      }
+    } else if (cs->handshakeState == HandshakeState::ESTABLISHED) {
+      driveChannelSend(peerAddr, channel_id, *cs, MAX_PACKETS_PER_EMIT,
+                       /*ignorePacing=*/true);
+    }
+    reapClosedChannelIfNeeded(peerAddr, channel_id);
   }
   if (clockInitialized_) {
     recomputeNextDeadline(currentTimeUs_);
@@ -1411,156 +1458,136 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
   if (dispatchDepth_ > 0)
     return;
 
-  // 0) Advance memory integrals up to now_us.
-  for (auto& peerEntry : peers_) {
-    for (auto& chEntry : peerEntry.second.channels) {
-      updateMemoryIntegral(chEntry.second);
+  // 0) Advance memory integrals up to now_us and snapshot keys so callbacks
+  //    (onSend / onClosed) can safely register or close channels without
+  //    invalidating map iterators.
+  std::vector<std::pair<SockAddr, uint32_t>> keys;
+  for (auto& [peerAddr, peerState] : peers_) {
+    for (auto& [channel_id, cs] : peerState.channels) {
+      updateMemoryIntegral(cs);
+      keys.emplace_back(peerAddr, channel_id);
     }
   }
 
   // 1) GC / handshake retry / drain-close sweep.
-  for (auto pit = peers_.begin(); pit != peers_.end();) {
-    auto& peerState = pit->second;
-    for (auto cit = peerState.channels.begin();
-         cit != peerState.channels.end();) {
-      ChannelState& cs = cit->second;
-      bool drop = false;
-      CloseReason dropReason = cs.closeReason;
+  for (const auto& [peerAddr, channel_id] : keys) {
+    ChannelState* cs = findChannel(peerAddr, channel_id);
+    if (!cs)
+      continue;
+    bool drop = false;
+    CloseReason dropReason = cs->closeReason;
 
-      // Idle GC (persistent channels opt out).
-      if (!cs.persistent && now_us > cs.lastActivityUs &&
-          (now_us - cs.lastActivityUs) >= channelInactivityUs_) {
-        LOGTRACE << "GC idle channel" << SVAR(pit->first) << VAR(cit->first);
-        drop = true;
-        dropReason = CloseReason::IDLE;
-      }
+    // Idle GC (persistent channels opt out).
+    if (!cs->persistent && now_us > cs->lastActivityUs &&
+        (now_us - cs->lastActivityUs) >= channelInactivityUs_) {
+      LOGTRACE << "GC idle channel" << SVAR(peerAddr) << VAR(channel_id);
+      drop = true;
+      dropReason = CloseReason::IDLE;
+    }
 
-      // Unacked data with a silent peer.
-      if (!drop && !cs.persistent && !cs.closeOnDrain && !cs.sendBuf.empty() &&
-          now_us > cs.ackWaitSinceUs &&
-          (now_us - cs.ackWaitSinceUs) >= channelInactivityUs_) {
-        LOGTRACE << "GC silent peer" << SVAR(pit->first) << VAR(cit->first);
-        drop = true;
-        dropReason = CloseReason::IDLE;
-      }
+    // Unacked data with a silent peer.
+    if (!drop && !cs->persistent && !cs->closeOnDrain && !cs->sendBuf.empty() &&
+        now_us > cs->ackWaitSinceUs &&
+        (now_us - cs->ackWaitSinceUs) >= channelInactivityUs_) {
+      LOGTRACE << "GC silent peer" << SVAR(peerAddr) << VAR(channel_id);
+      drop = true;
+      dropReason = CloseReason::IDLE;
+    }
 
-      // Handshake retries.
-      if (!drop && cs.handshakeState == HandshakeState::OPEN_SENT &&
-          cs.hasFirstHandshakeSent) {
-        const uint64_t since = (now_us > cs.lastHandshakeAttemptUs)
-                                 ? (now_us - cs.lastHandshakeAttemptUs)
-                                 : 0;
-        if (since >= handshakeRetryUs_) {
-          if (cs.handshakeRetries >= config_.handshakeMaxRetries) {
-            LOGDEBUG << "handshake exhausted" << SVAR(pit->first)
-                     << VAR(cit->first);
-            cs.handshakeState = HandshakeState::CLOSED;
-            cs.closeReason = CloseReason::HANDSHAKE_FAILED;
-            drop = true;
-            dropReason = CloseReason::HANDSHAKE_FAILED;
-          } else {
-            ++cs.handshakeRetries;
-            cs.lastHandshakeAttemptUs = now_us;
-            emitHandshake(pit->first, cit->first, cs, HS_OPEN);
-          }
+    // Handshake retries.
+    if (!drop && cs->handshakeState == HandshakeState::OPEN_SENT &&
+        cs->hasFirstHandshakeSent) {
+      const uint64_t since = (now_us > cs->lastHandshakeAttemptUs)
+                               ? (now_us - cs->lastHandshakeAttemptUs)
+                               : 0;
+      if (since >= handshakeRetryUs_) {
+        if (cs->handshakeRetries >= config_.handshakeMaxRetries) {
+          LOGDEBUG << "handshake exhausted" << SVAR(peerAddr)
+                   << VAR(channel_id);
+          cs->handshakeState = HandshakeState::CLOSED;
+          cs->closeReason = CloseReason::HANDSHAKE_FAILED;
+          drop = true;
+          dropReason = CloseReason::HANDSHAKE_FAILED;
+        } else {
+          ++cs->handshakeRetries;
+          cs->lastHandshakeAttemptUs = now_us;
+          emitHandshake(peerAddr, channel_id, *cs, HS_OPEN);
         }
-      }
-
-      // Deferred graceful close check.
-      if (!drop && checkChannelDrainClose(pit->first, cit->first, cs, now_us)) {
-        drop = true;
-        dropReason = cs.closeReason;
-      }
-
-      if (cs.handshakeState == HandshakeState::CLOSED) {
-        drop = true;
-      }
-
-      if (drop) {
-        destroyChannel(pit->first, cit->first, cs, dropReason);
-        cit = peerState.channels.erase(cit);
-      } else {
-        ++cit;
       }
     }
 
-    if (peerState.channels.empty()) {
-      pit = peers_.erase(pit);
-    } else {
-      ++pit;
+    // Deferred graceful close check.
+    if (!drop && checkChannelDrainClose(peerAddr, channel_id, *cs, now_us)) {
+      drop = true;
+      dropReason = cs->closeReason;
+    }
+
+    if (cs->handshakeState == HandshakeState::CLOSED) {
+      drop = true;
+      dropReason = cs->closeReason;
+    }
+
+    if (drop) {
+      eraseAndNotifyChannel(peerAddr, channel_id, dropReason);
     }
   }
 
   // 2) Drive outbound packets, loss/PTO timers, delayed ACKs, and ZWP probes.
-  //    Note: emitHandshake / emitOnePacket can theoretically mark CLOSED on
-  //    SEQNO_EXHAUSTED, so collect or reap afterwards if needed.
-  bool anyClosedDuringSend = false;
-  for (auto& [peerAddr, peerState] : peers_) {
-    for (auto& [channel_id, cs] : peerState.channels) {
-      switch (cs.handshakeState) {
-      case HandshakeState::OPEN_SENT:
-        if (!cs.hasFirstHandshakeSent) {
-          cs.hasFirstHandshakeSent = true;
-          cs.firstHandshakeSentUs = now_us;
-          cs.firstHandshakeClockValid = true;
-          cs.lastHandshakeAttemptUs = now_us;
-          emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
-        }
-        break;
-
-      case HandshakeState::ESTABLISHED: {
-        // Check RFC 9002 loss / PTO timer.
-        onLossOrPtoTimer(peerAddr, channel_id, cs);
-
-        // Check Zero-Window Probe timer when flow-control blocked.
-        updateZwpTimer(cs);
-        if (cs.zwpDeadlineUs != 0 && now_us >= cs.zwpDeadlineUs) {
-          refillChannelBucket(cs);
-          if (!cs.bucketEnabled || !cs.bucketExhausted) {
-            ++cs.zwpCount;
-            cs.zwpDeadlineUs = 0;
-            emitOnePacket(peerAddr, channel_id, cs, /*ackOnly=*/false,
-                          /*isProbe=*/true);
-            updateZwpTimer(cs);
-          }
-        }
-
-        // Emit ready data (and piggybacked ACKs) or due delayed ACK.
-        driveChannelSend(peerAddr, channel_id, cs, MAX_PACKETS_PER_EMIT);
-
-        if (cs.handshakeState == HandshakeState::CLOSED) {
-          anyClosedDuringSend = true;
-        }
-        break;
-      }
-
-      case HandshakeState::IDLE:
-      case HandshakeState::ACCEPT_SENT:
-      case HandshakeState::CLOSED:
-        break;
-      }
+  //    Refresh keys in case onClosed() registered a replacement channel.
+  keys.clear();
+  for (const auto& [peerAddr, peerState] : peers_) {
+    for (const auto& [channel_id, _] : peerState.channels) {
+      keys.emplace_back(peerAddr, channel_id);
     }
   }
+  for (const auto& [peerAddr, channel_id] : keys) {
+    ChannelState* cs = findChannel(peerAddr, channel_id);
+    if (!cs)
+      continue;
+    switch (cs->handshakeState) {
+    case HandshakeState::OPEN_SENT:
+      if (!cs->hasFirstHandshakeSent) {
+        cs->hasFirstHandshakeSent = true;
+        cs->firstHandshakeSentUs = now_us;
+        cs->firstHandshakeClockValid = true;
+        cs->lastHandshakeAttemptUs = now_us;
+        emitHandshake(peerAddr, channel_id, *cs, HS_OPEN);
+      }
+      break;
 
-  if (anyClosedDuringSend) {
-    for (auto pit = peers_.begin(); pit != peers_.end();) {
-      auto& peerState = pit->second;
-      for (auto cit = peerState.channels.begin();
-           cit != peerState.channels.end();) {
-        if (cit->second.handshakeState == HandshakeState::CLOSED) {
-          destroyChannel(pit->first, cit->first, cit->second,
-                         cit->second.closeReason);
-          cit = peerState.channels.erase(cit);
-        } else {
-          ++cit;
+    case HandshakeState::ESTABLISHED: {
+      // Check RFC 9002 loss / PTO timer.
+      onLossOrPtoTimer(peerAddr, channel_id, *cs);
+      if (cs->handshakeState != HandshakeState::ESTABLISHED)
+        break;
+
+      // Check Zero-Window Probe timer when flow-control blocked.
+      updateZwpTimer(*cs);
+      if (cs->zwpDeadlineUs != 0 && now_us >= cs->zwpDeadlineUs) {
+        refillChannelBucket(*cs);
+        if (!cs->bucketEnabled || !cs->bucketExhausted) {
+          ++cs->zwpCount;
+          cs->zwpDeadlineUs = 0;
+          emitOnePacket(peerAddr, channel_id, *cs, /*ackOnly=*/false,
+                        /*isProbe=*/true);
+          if (cs->handshakeState != HandshakeState::ESTABLISHED)
+            break;
+          updateZwpTimer(*cs);
         }
       }
-      if (peerState.channels.empty()) {
-        pit = peers_.erase(pit);
-      } else {
-        ++pit;
-      }
+
+      // Emit ready data (and piggybacked ACKs) or due delayed ACK.
+      driveChannelSend(peerAddr, channel_id, *cs, MAX_PACKETS_PER_EMIT);
+      break;
     }
+
+    case HandshakeState::IDLE:
+    case HandshakeState::ACCEPT_SENT:
+    case HandshakeState::CLOSED:
+      break;
+    }
+
+    reapClosedChannelIfNeeded(peerAddr, channel_id);
   }
 
   recomputeNextDeadline(now_us);
@@ -1696,8 +1723,12 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       return;
     }
     LOGTRACE << "received HS_CLOSE, tearing down channel" << VAR(channel_id);
-    destroyChannel(peer, channel_id, *cs, CloseReason::PEER_CLOSED);
-    eraseChannelSilent(peer, channel_id);
+    if (dispatchDepth_ > 0) {
+      cs->handshakeState = HandshakeState::CLOSED;
+      cs->closeReason = CloseReason::PEER_CLOSED;
+      return;
+    }
+    eraseAndNotifyChannel(peer, channel_id, CloseReason::PEER_CLOSED);
     return;
   }
 
@@ -1740,18 +1771,23 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       return;
 
     bool chargeOpen = !inboundCharged;
+    if (cs->handshakeState == HandshakeState::CLOSED) {
+      if (inboundCharged && cs->metrics.bytesReceived >= wireBytes)
+        cs->metrics.bytesReceived -= wireBytes;
+      if (dispatchDepth_ > 0)
+        return;
+      eraseAndNotifyChannel(peer, channel_id, cs->closeReason);
+      cs = getOrCreateChannel(peer, channel_id);
+      if (!cs)
+        return;
+      chargeOpen = true;
+    }
     switch (cs->handshakeState) {
     case HandshakeState::IDLE:
       cs->lastActivityUs = currentTimeUs_;
       break;
     case HandshakeState::CLOSED:
-      if (inboundCharged && cs->metrics.bytesReceived >= wireBytes)
-        cs->metrics.bytesReceived -= wireBytes;
-      destroyChannel(peer, channel_id, *cs, cs->closeReason);
-      resetChannel(*cs);
-      cs->lastActivityUs = currentTimeUs_;
-      chargeOpen = true;
-      break;
+      return;
     case HandshakeState::OPEN_SENT: {
       // Simultaneous open: peer's OPEN wins.
       cs->lastActivityUs = currentTimeUs_;
@@ -1764,6 +1800,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs,
                         peerMaxAckDelayUnits);
       emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
+      if (cs->handshakeState == HandshakeState::CLOSED)
+        return;
       promoteToEstablished(peer, channel_id, *cs);
       return;
     }
@@ -1798,10 +1836,16 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       return;
     }
 
-    auto handler = listener_->onAccept(peer, channel_id);
-    if (!handler) {
-      LOGTRACE << "accept rejected" << VAR(channel_id);
-      eraseChannelSilent(peer, channel_id);
+    std::shared_ptr<ChannelHandler> handler;
+    {
+      DepthGuard g(dispatchDepth_);
+      handler = listener_->onAccept(peer, channel_id);
+    }
+    if (!handler || cs->handshakeState != HandshakeState::IDLE) {
+      if (!handler) {
+        LOGTRACE << "accept rejected" << VAR(channel_id);
+        eraseChannelSilent(peer, channel_id);
+      }
       return;
     }
     if (chargeOpen) {
@@ -1820,6 +1864,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     if (cs->handshakeState == HandshakeState::CLOSED)
       return;
     emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
+    if (cs->handshakeState == HandshakeState::CLOSED)
+      return;
     promoteToEstablished(peer, channel_id, *cs);
     return;
   }
@@ -1943,21 +1989,32 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
   if (cs->sessionToken != session_token) {
     if (cs->pendingRestart &&
         cs->pendingRestart->sessionToken == session_token) {
+      if (dispatchDepth_ > 0)
+        return;
       const auto pr = *cs->pendingRestart;
       const uint64_t subtract =
         pr.openWireBytes + (inboundCharged ? wireBytes : 0);
       cs->metrics.bytesReceived = (cs->metrics.bytesReceived >= subtract)
                                     ? (cs->metrics.bytesReceived - subtract)
                                     : 0;
-      destroyChannel(peer, channel_id, *cs, CloseReason::PEER_RESTART);
-      resetChannel(*cs);
+      eraseAndNotifyChannel(peer, channel_id, CloseReason::PEER_RESTART);
+      if (findChannel(peer, channel_id) != nullptr)
+        return;
 
-      auto handler = listener_->onAccept(peer, channel_id);
-      if (!handler) {
-        LOGTRACE << "restart accept rejected" << VAR(channel_id);
-        eraseChannelSilent(peer, channel_id);
+      std::shared_ptr<ChannelHandler> handler;
+      {
+        DepthGuard g(dispatchDepth_);
+        handler = listener_->onAccept(peer, channel_id);
+      }
+      if (!handler || findChannel(peer, channel_id) != nullptr) {
+        if (!handler) {
+          LOGTRACE << "restart accept rejected" << VAR(channel_id);
+        }
         return;
       }
+      cs = getOrCreateChannel(peer, channel_id);
+      if (!cs)
+        return;
       cs->weInitiated = false;
       cs->nonceRemote = pr.nonceRemote;
       cs->nonceLocal = pr.nonceLocal;
@@ -2272,9 +2329,9 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     if (cs->reorderBuf.size() > config_.maxReorderMessagesPerChannel ||
         cs->reorderBytes > config_.maxReorderBytesPerChannel) {
       LOGDEBUG << "reorder cap breach — closing channel" << VAR(channel_id);
-      reportAbuse(peer, channel_id, AbuseSignal::REORDER_CAP_BREACH);
       cs->handshakeState = HandshakeState::CLOSED;
       cs->closeReason = CloseReason::REORDER_BREACH;
+      reportAbuse(peer, channel_id, AbuseSignal::REORDER_CAP_BREACH);
       return;
     }
   }
@@ -2331,15 +2388,17 @@ void Rudp::deliverInOrder(const SockAddr& peer, uint32_t channel_id,
     if (it->first != cs.solidAck + 1)
       break;
 
-    const size_t msgLen = it->second.size();
+    const uint32_t seq = it->first;
+    Bytes msg = std::move(it->second);
+    const size_t msgLen = msg.size();
+    cs.reorderBytes -= msgLen;
+    cs.solidAck = seq;
     cs.rxBytesDelivered += msgLen;
+    cs.reorderBuf.erase(it);
     if (cs.handler) {
       DepthGuard g(dispatchDepth_);
-      cs.handler->onReliableMessage(it->second);
+      cs.handler->onReliableMessage(msg);
     }
-    cs.reorderBytes -= msgLen;
-    cs.solidAck = it->first;
-    cs.reorderBuf.erase(it);
   }
   (void)peer;
   (void)channel_id;
@@ -2404,7 +2463,10 @@ size_t Rudp::emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
     cs.metrics.bytesSent += pkt.size();
   }
   const size_t sentBytes = pkt.size();
-  listener_->onSend(peer, pkt);
+  {
+    DepthGuard g(dispatchDepth_);
+    listener_->onSend(peer, pkt);
+  }
   return sentBytes;
 }
 
@@ -2421,7 +2483,10 @@ void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
   appendCrc32cTrailer(pkt);
   LOGTRACE << "emit HS_CLOSE" << VAR(channel_id) << VAR(pkt.size());
   cs.metrics.bytesSent += pkt.size();
-  listener_->onSend(peer, pkt);
+  {
+    DepthGuard g(dispatchDepth_);
+    listener_->onSend(peer, pkt);
+  }
 }
 
 bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
@@ -2430,29 +2495,6 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
     cs.handshakeState = HandshakeState::CLOSED;
     cs.closeReason = CloseReason::SEQNO_EXHAUSTED;
     return false;
-  }
-
-  // Decide ACK block inclusion & range count.
-  const bool haveRxPkts = !cs.rxAck.empty();
-  const size_t availableRanges =
-    haveRxPkts ? std::min(cs.rxAck.ranges.size(), MAX_ACK_RANGES) : 0;
-  // Count how many leading ranges can be wire-encoded with uint16_t spans/gaps.
-  // Once a range's span exceeds uint16_t max, its encoded length is clamped so
-  // any following range's gap would decode from the wrong cursor.
-  size_t encodableRanges = availableRanges > 0 ? 1 : 0;
-  for (size_t i = 1; i < availableRanges; ++i) {
-    const uint32_t prevHigh = cs.rxAck.ranges[i - 1].second;
-    const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
-    if (prevHigh - prevLow > std::numeric_limits<uint16_t>::max())
-      break;
-    const uint32_t curHigh = cs.rxAck.ranges[i].second;
-    if (static_cast<uint64_t>(prevLow) <=
-        static_cast<uint64_t>(curHigh) + 1)
-      break;
-    const uint64_t gap = static_cast<uint64_t>(prevLow) - curHigh - 1;
-    if (gap == 0 || gap - 1 > std::numeric_limits<uint16_t>::max())
-      break;
-    ++encodableRanges;
   }
 
   // Peek the size of the first reliable message we want to send so we know
@@ -2481,11 +2523,33 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   }
 
   const size_t totalBodyBudget = MAX_PACKET_SIZE - CHANNEL_HEADER_SIZE - CRC_SIZE; // 1236
+  size_t encodableRanges = 0;
   size_t ackRangesToWrite = 0;
   size_t ackBlockSize = 0;
-  if (haveRxPkts) {
+  auto computeAckPlan = [&]() {
+    encodableRanges = 0;
+    ackRangesToWrite = 0;
+    ackBlockSize = 0;
+    if (cs.rxAck.empty())
+      return;
+    const size_t available = std::min(cs.rxAck.ranges.size(), MAX_ACK_RANGES);
+    encodableRanges = 1;
+    for (size_t i = 1; i < available; ++i) {
+      const uint32_t prevHigh = cs.rxAck.ranges[i - 1].second;
+      const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
+      if (prevHigh - prevLow > std::numeric_limits<uint16_t>::max())
+        break;
+      const uint32_t curHigh = cs.rxAck.ranges[i].second;
+      if (static_cast<uint64_t>(prevLow) <=
+          static_cast<uint64_t>(curHigh) + 1)
+        break;
+      const uint64_t gap = static_cast<uint64_t>(prevLow) - curHigh - 1;
+      if (gap == 0 || gap - 1 > std::numeric_limits<uint16_t>::max())
+        break;
+      ++encodableRanges;
+    }
     // At least 1 ACK range always fits alongside MAX_MESSAGE_SIZE (9 + 6 + 1221 = 1236).
-    size_t maxAckBudget =
+    const size_t maxAckBudget =
       (totalBodyBudget >= firstMsgNeed) ? (totalBodyBudget - firstMsgNeed) : 0;
     if (maxAckBudget >= ACK_BASE_SIZE) {
       const size_t extraFit =
@@ -2496,7 +2560,8 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
       ackBlockSize =
         ACK_BASE_SIZE + (ackRangesToWrite - 1) * ACK_EXTRA_RANGE_SIZE;
     }
-  }
+  };
+  computeAckPlan();
 
   // If we have multiple SACK ranges AND an ACK is actively due AND we had to
   // truncate ranges to fit a huge message, emit a dedicated tiny ACK-only
@@ -2512,6 +2577,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
       cs.closeReason = CloseReason::SEQNO_EXHAUSTED;
       return false;
     }
+    computeAckPlan();
   }
 
   size_t payloadBudget = totalBodyBudget - ackBlockSize;
@@ -2728,19 +2794,22 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   cs.lastActivityUs = currentTimeUs_;
   cs.metrics.bytesSent += wireSize;
 
-  LOGTRACE << "emit channel v1" << VAR(channel_id) << VAR(pktNum)
-           << VAR(picked.size()) << VAR(wireSize) << VAR(isProbe);
-  listener_->onSend(peer, pkt);
-
-  // Charge token bucket and pacer on non-ACK-only packets.
+  // Charge token bucket and pacer on non-ACK-only packets before invoking
+  // onSend so re-entrant callbacks observe up-to-date pacing/bucket state.
   if (!ackOnly) {
     chargeChannelBucket(cs, wireSize);
     if (!isProbe) {
       chargePacer(cs, wireSize);
     }
   }
-
   updateZwpTimer(cs);
+
+  LOGTRACE << "emit channel v1" << VAR(channel_id) << VAR(pktNum)
+           << VAR(picked.size()) << VAR(wireSize) << VAR(isProbe);
+  {
+    DepthGuard g(dispatchDepth_);
+    listener_->onSend(peer, pkt);
+  }
   return true;
 }
 

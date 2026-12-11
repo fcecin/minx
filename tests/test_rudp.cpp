@@ -5004,4 +5004,148 @@ BOOST_AUTO_TEST_CASE(TestRudpPreClockChannelRebaseAndRegisterDeadlineFold) {
   BOOST_CHECK_EQUAL(carol.nextDeadlineUs(), now);
 }
 
+// Regression: re-entrancy safety & CLOSED channel guards:
+// 1) Reopening the same channel inside onClosed() with maxChannelsPerPeer=1
+//    succeeds cleanly (channel is erased before onClosed fires).
+// 2) onAbuse() calling closeChannel() on REORDER_CAP_BREACH does not UAF or
+//    overwrite CloseReason::REORDER_BREACH.
+// 3) onSend() calling closeChannel() cleanly defers and reaps the channel.
+// 4) push() returns false on a deferred-CLOSED channel and duplicate
+//    closeChannel() preserves the original CloseReason.
+BOOST_AUTO_TEST_CASE(TestRudpReentrancySafetyAndClosedGuards) {
+  // Part 1: Reopen inside onClosed() with maxChannelsPerPeer == 1.
+  {
+    minx::RudpConfig cfg;
+    cfg.maxChannelsPerPeer = 1;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0xAA80;
+    TestListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    const SockAddr bA = makeAddr(40980);
+    alice.tick(1000);
+
+    bool reopenedOk = false;
+    auto secondH = std::make_shared<TestChannelHandler>();
+    struct ReopenHandler : TestChannelHandler {
+      std::function<void()> onClosedHook;
+      void onClosed(Rudp::CloseReason r) override {
+        TestChannelHandler::onClosed(r);
+        if (onClosedHook) onClosedHook();
+      }
+    };
+    auto firstH = std::make_shared<ReopenHandler>();
+    firstH->onClosedHook = [&]() {
+      reopenedOk = alice.registerChannel(bA, 20, secondH);
+    };
+    BOOST_REQUIRE(alice.registerChannel(bA, 20, firstH));
+    alice.closeChannel(bA, 20, Rudp::CloseReason::APPLICATION);
+    BOOST_TEST(firstH->closed);
+    BOOST_TEST(reopenedOk);
+    BOOST_CHECK_EQUAL(alice.channelCount(bA), 1u);
+    BOOST_CHECK(alice.channelHandler(bA, 20) == secondH);
+  }
+
+  // Part 2: onAbuse calling closeChannel() on REORDER_CAP_BREACH + no UAF.
+  {
+    struct AbuseClosingListener : TestListener {
+      Rudp* self = nullptr;
+      void onAbuse(const SockAddr& peer, uint32_t cid,
+                   Rudp::AbuseSignal sig) override {
+        TestListener::onAbuse(peer, cid, sig);
+        if (self && sig == Rudp::AbuseSignal::REORDER_CAP_BREACH) {
+          self->closeChannel(peer, cid, Rudp::CloseReason::APPLICATION);
+        }
+      }
+    };
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.maxReorderMessagesPerChannel = 3;
+    cfg.rngSeed = 0xAA81;
+    TestListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0xAA82;
+    AbuseClosingListener bobL;
+    Rudp bob(&bobL, cfg);
+    bobL.self = &bob;
+
+    const SockAddr aA = makeAddr(40981), bA = makeAddr(40982);
+    FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+    uint64_t now = 1000;
+    aliceL.push(alice, bA, 21, B("init"), true);
+    alice.tick(now);
+    wire.deliverAll(now);
+    BOOST_REQUIRE(bob.isEstablished(aA, 21));
+    auto bobH = bobL.handler(aA, 21);
+    const uint64_t tok = bob.sessionToken(aA, 21);
+
+    for (uint32_t mid = 100; mid <= 104; ++mid) {
+      Bytes body = forgeChannelBody(21, tok, 0, mid, {{mid, B("xx")}});
+      bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, now);
+      if (bobH->closed) break;
+    }
+    BOOST_REQUIRE(bobH->closed);
+    BOOST_REQUIRE(bobH->closedReason.has_value());
+    BOOST_CHECK_EQUAL(static_cast<int>(*bobH->closedReason),
+                      static_cast<int>(Rudp::CloseReason::REORDER_BREACH));
+    BOOST_CHECK_EQUAL(bob.channelCount(aA), 0u);
+  }
+
+  // Part 3: onSend() calling closeChannel() during flush() safely defers & reaps.
+  {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0xAA83;
+    TestListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    const SockAddr bA = makeAddr(40983);
+    alice.tick(1000);
+    auto h = aliceL.registerChannel(alice, bA, 22);
+    BOOST_REQUIRE(h != nullptr);
+    aliceL.sink = [&](const SockAddr& peer, const Bytes&) {
+      alice.closeChannel(peer, 22, Rudp::CloseReason::APPLICATION);
+    };
+    alice.flush();
+    BOOST_TEST(h->closed);
+    BOOST_CHECK_EQUAL(alice.channelCount(bA), 0u);
+  }
+
+  // Part 4: push() on deferred-CLOSED channel returns false, and duplicate
+  // closeChannel() does not overwrite the original CloseReason.
+  {
+    struct DeferredCloseChecker : TestChannelHandler {
+      bool pushAfterClose = true;
+      void onReliableMessage(const Bytes& m) override {
+        TestChannelHandler::onReliableMessage(m);
+        rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::IDLE);
+        rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION);
+        pushAfterClose = rudp()->push(peer(), channelId(), B("nope"), true);
+      }
+    };
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0xAA84;
+    TestListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0xAA85;
+    TestListener bobL;
+    Rudp bob(&bobL, cfg);
+    auto checker = std::make_shared<DeferredCloseChecker>();
+    bobL.handlerFactory = [&](const SockAddr&, uint32_t) { return checker; };
+
+    const SockAddr aA = makeAddr(40984), bA = makeAddr(40985);
+    FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+    uint64_t now = 1000;
+    aliceL.push(alice, bA, 23, B("trigger"), true);
+    alice.tick(now);
+    wire.deliverAll(now);
+
+    BOOST_TEST(!checker->pushAfterClose);
+    BOOST_REQUIRE(checker->closed);
+    BOOST_REQUIRE(checker->closedReason.has_value());
+    BOOST_CHECK_EQUAL(static_cast<int>(*checker->closedReason),
+                      static_cast<int>(Rudp::CloseReason::IDLE));
+    BOOST_CHECK_EQUAL(bob.channelCount(aA), 0u);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -675,8 +675,18 @@ private:
 
   size_t channelBufferBytes(const ChannelState& cs) const;
   void updateMemoryIntegral(ChannelState& cs);
-  void destroyChannel(const SockAddr& peer, uint32_t channel_id,
-                      ChannelState& cs, CloseReason reason);
+  struct ClosedChannel {
+    SockAddr peer;
+    uint32_t channelId = 0;
+    ChannelMetrics metrics;
+    std::shared_ptr<ChannelHandler> handler;
+    CloseReason reason = CloseReason::APPLICATION;
+  };
+  ClosedChannel detachChannel(const SockAddr& peer, uint32_t channel_id,
+                              ChannelState& cs, CloseReason reason);
+  void notifyClosed(ClosedChannel&& closed);
+  void eraseAndNotifyChannel(const SockAddr& peer, uint32_t channel_id,
+                             CloseReason reason);
   void reportAbuse(const SockAddr& peer, uint32_t channel_id,
                    AbuseSignal signal);
 
