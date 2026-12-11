@@ -5386,4 +5386,71 @@ BOOST_AUTO_TEST_CASE(TestRudpUpdateReceiveBufferClampsToReorderCapAndResetsOnZer
   BOOST_TEST(st->peerMaxDataBytes >= 14'000u); // 10,000 delivered + 4,000 restored cap
 }
 
+// Regression (Fable #1): a spoofed HS_OPEN arriving while the initiator is in
+// OPEN_SENT must not poison sessionToken/flow params or promote early; once the
+// real peer's HS_ACCEPT arrives, both sides establish cleanly with matching
+// tokens and zero abuse signals.
+BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsOpenDuringOpenSentDoesNotPoisonSession) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0xFA01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xFA02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41101), bA = makeAddr(41102);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  BOOST_REQUIRE(aliceL.push(alice, bA, 41, B("real-payload"), true));
+  alice.tick(now);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u); // Alice's HS_OPEN in flight
+
+  // Off-path attacker injects a spoofed HS_OPEN with bogus nonce and tiny rate/window.
+  minx::Bytes spoof;
+  spoof.resize(spoof.max_size());
+  minx::Buffer fb(spoof);
+  fb.put<uint32_t>(41);                  // channel_id
+  fb.put<uint8_t>(Rudp::HS_OPEN);        // kind
+  fb.put<uint64_t>(0xBADCAFE012345678ULL); // attacker nonce
+  fb.put<uint32_t>(1);                   // 1 B/s poison rate
+  fb.put<uint32_t>(1);                   // 1 B poison burst
+  fb.put<uint32_t>(64);                  // tiny poison max_data
+  fb.put<uint16_t>(1);                   // tiny poison rwnd_msgs
+  fb.put<uint16_t>(0);                   // max_ack_delay_units
+  spoof.resize(fb.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, spoof);
+
+  alice.onPacket(bA, Rudp::KEY_V1_HANDSHAKE, spoof, now += 1'000);
+
+  // Alice must still be in OPEN_SENT, not prematurely ESTABLISHED.
+  BOOST_TEST(!alice.isEstablished(bA, 41));
+
+  // Deliver the queued packets (Alice's real HS_OPEN -> Bob -> real HS_ACCEPT -> Alice).
+  // (The HS_ACCEPT Alice echoed to Bob for the spoofed OPEN is harmlessly dropped
+  // by Bob because Bob is not in OPEN_SENT.)
+  wire.deliverAll(now += 5'000);
+
+  BOOST_REQUIRE(alice.isEstablished(bA, 41));
+  BOOST_REQUIRE(bob.isEstablished(aA, 41));
+  BOOST_TEST(alice.sessionToken(bA, 41) == bob.sessionToken(aA, 41));
+  BOOST_TEST(aliceL.abuses.empty());
+  BOOST_TEST(bobL.abuses.empty());
+
+  // Verify real data flows cleanly and attacker's 64-byte window was NOT applied.
+  const auto st = alice.transportStatsFor(bA, 41);
+  BOOST_REQUIRE(st.has_value());
+  BOOST_TEST(st->peerMaxDataBytes > 1000u);
+  for (int i = 0; i < 4; ++i) {
+    alice.tick(now += 5'000);
+    wire.deliverAll(now);
+    bob.tick(now += 5'000);
+    wire.deliverAll(now);
+  }
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("real-payload"));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

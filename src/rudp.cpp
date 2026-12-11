@@ -1825,20 +1825,13 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
     case HandshakeState::CLOSED:
       return;
     case HandshakeState::OPEN_SENT: {
-      // Simultaneous open: peer's OPEN wins.
-      cs->lastActivityUs = currentTimeUs_;
-      cs->weInitiated = false;
-      cs->nonceRemote = nonce;
-      cs->sessionToken = deriveSessionToken(cs->nonceRemote, cs->nonceLocal);
-      cs->handshakeState = HandshakeState::ACCEPT_SENT;
-      cs->lastHandshakeAttemptUs = currentTimeUs_;
-      initChannelBucket(*cs, peerRate, peerBurst);
-      applyPeerFlowInit(*cs, peerInitMaxData, peerInitRwndMsgs,
-                        peerMaxAckDelayUnits);
-      emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
-      if (cs->handshakeState == HandshakeState::CLOSED)
-        return;
-      promoteToEstablished(peer, channel_id, *cs);
+      // Simultaneous open: answer with HS_ACCEPT bound to both nonces without
+      // mutating channel state or leaving OPEN_SENT. A real simultaneous open
+      // converges when the peer's HS_ACCEPT (bound to our nonceLocal) arrives;
+      // a spoofed HS_OPEN cannot hijack sessionToken or flow parameters.
+      emitHandshakePacket(peer, channel_id, *cs, HS_ACCEPT, cs->nonceLocal,
+                          deriveSessionToken(nonce, cs->nonceLocal),
+                          /*chargeMetrics=*/true);
       return;
     }
     case HandshakeState::ACCEPT_SENT:
