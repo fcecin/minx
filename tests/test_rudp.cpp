@@ -5720,4 +5720,280 @@ BOOST_AUTO_TEST_CASE(TestRudpThreeWayPeerRestartSurvivesSpoofedOpenSpray) {
   BOOST_TEST(bob.isEstablished(aA, 50));
 }
 
+// Regression (Scan #2 M1): staggered simultaneous open where Bob's HS_OPEN
+// arrives at Alice (creating a PendingOpen) before Alice calls registerChannel().
+// Alice must reuse the pending local nonce, promote her registered OPEN_SENT
+// channel directly when Bob's Leg 3 CHANNEL arrives (without onAccept,
+// STRAY_CHANNEL_PACKET, or PEER_RESTART), and deliver both directions cleanly.
+BOOST_AUTO_TEST_CASE(TestRudpThreeWayStaggeredSimultaneousOpenConverges) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0x3D01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3D02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41231), bA = makeAddr(41232);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+
+  // 1) Bob opens channel 61 and sends HS_OPEN to Alice (Alice has no channel yet).
+  BOOST_REQUIRE(bobL.push(bob, aA, 61, B("from-bob"), true));
+  bob.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+
+  // Deliver Bob's HS_OPEN to Alice -> Alice creates PendingOpen & sends HS_ACCEPT.
+  wire.deliverN(1, now += 2'000);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+  BOOST_TEST(alice.pendingOpenCount() == 1u);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u); // Alice's HS_ACCEPT to Bob
+
+  // 2) Before Alice's HS_ACCEPT reaches Bob, Alice's app registers channel 61!
+  BOOST_REQUIRE(aliceL.push(alice, bA, 61, B("from-alice"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 2u); // [Alice's HS_ACCEPT, Alice's HS_OPEN]
+
+  // 3) Deliver Alice's HS_ACCEPT to Bob first (normal arrival order): Bob
+  // promotes to ESTABLISHED and immediately sends Leg 3 CHANNEL("from-bob").
+  // Deliver all remaining packets; Alice must promote directly in OPEN_SENT!
+  wire.deliverAll(now += 2'000);
+  for (int i = 0; i < 4; ++i) {
+    alice.tick(now += 5'000);
+    wire.deliverAll(now);
+    bob.tick(now += 5'000);
+    wire.deliverAll(now);
+  }
+
+  BOOST_REQUIRE(alice.isEstablished(bA, 61));
+  BOOST_REQUIRE(bob.isEstablished(aA, 61));
+  BOOST_TEST(alice.sessionToken(bA, 61) == bob.sessionToken(aA, 61));
+  BOOST_TEST(aliceL.acceptCalls.empty()); // kept Alice's registered handler
+  BOOST_TEST(bobL.acceptCalls.empty());
+  BOOST_TEST(aliceL.closedCount() == 0u); // no spurious PEER_RESTART
+  BOOST_TEST(bobL.closedCount() == 0u);
+  BOOST_TEST(aliceL.abuses.empty());
+  BOOST_TEST(bobL.abuses.empty());
+  BOOST_TEST(alice.pendingOpenCount() == 0u);
+  BOOST_TEST(bob.pendingOpenCount() == 0u);
+  BOOST_REQUIRE_EQUAL(aliceL.received.size(), 1u);
+  BOOST_TEST(aliceL.received[0].data == B("from-bob"));
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("from-alice"));
+}
+
+// Regression (Scan #2 M1 deep audit — Order-2 split-brain): staggered
+// simultaneous open WITH spoofed HS_OPENs AND packet reordering so Alice's
+// HS_OPEN arrives at Bob BEFORE Alice's earlier HS_ACCEPT. Because Alice
+// reuses her pending local nonce across spoofed OPENs and registerChannel(),
+// both sides derive the exact same session_token with zero split-brain, zero
+// PEER_RESTART, and all spoofed PendingOpens swept upon promotion.
+BOOST_AUTO_TEST_CASE(TestRudpThreeWayStaggeredReorderedWithSpoofsNoSplitBrain) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0x3E01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3E02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41241), bA = makeAddr(41242);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+
+  auto injectSpoofOpenToAlice = [&](uint64_t nonce) {
+    minx::Bytes body;
+    body.resize(body.max_size());
+    minx::Buffer fb(body);
+    fb.put<uint32_t>(62);
+    fb.put<uint8_t>(Rudp::HS_OPEN);
+    fb.put<uint64_t>(nonce);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(2 * 1024 * 1024);
+    fb.put<uint16_t>(1024);
+    fb.put<uint16_t>(0);
+    body.resize(fb.getSize());
+    appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+    alice.onPacket(bA, Rudp::KEY_V1_HANDSHAKE, body, now);
+  };
+
+  // Spoof arrives at Alice before Bob's real HS_OPEN.
+  injectSpoofOpenToAlice(0xDEAD000000000001ULL);
+  wire.clearQueue();
+
+  // Bob opens channel 62 and sends HS_OPEN -> Alice.
+  BOOST_REQUIRE(bobL.push(bob, aA, 62, B("bob-msg"), true));
+  bob.flush();
+  wire.deliverN(1, now += 1'000);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u); // Alice's HS_ACCEPT for Bob
+
+  // Another spoof arrives at Alice before Alice registers.
+  injectSpoofOpenToAlice(0xDEAD000000000002ULL);
+  // Drop the HS_ACCEPT generated for the second spoof (keep Bob's HS_ACCEPT).
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 2u);
+  const auto aliceAcceptForBob = wire.queue.front();
+  wire.clearQueue();
+
+  // Alice calls registerChannel + pushes data -> Alice emits HS_OPEN.
+  BOOST_REQUIRE(aliceL.push(alice, bA, 62, B("alice-msg"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  const auto aliceOpen = wire.queue.front();
+  wire.clearQueue();
+
+  // REORDER: deliver Alice's HS_OPEN to Bob BEFORE Alice's HS_ACCEPT!
+  wire.queue.push_back(aliceOpen);
+  wire.queue.push_back(aliceAcceptForBob);
+  wire.deliverAll(now += 2'000);
+  for (int i = 0; i < 4; ++i) {
+    alice.tick(now += 5'000);
+    wire.deliverAll(now);
+    bob.tick(now += 5'000);
+    wire.deliverAll(now);
+  }
+
+  BOOST_REQUIRE(alice.isEstablished(bA, 62));
+  BOOST_REQUIRE(bob.isEstablished(aA, 62));
+  BOOST_TEST(alice.sessionToken(bA, 62) == bob.sessionToken(aA, 62));
+  BOOST_TEST(aliceL.closedCount() == 0u);
+  BOOST_TEST(bobL.closedCount() == 0u);
+  BOOST_TEST(aliceL.abuses.empty());
+  BOOST_TEST(bobL.abuses.empty());
+  BOOST_TEST(alice.pendingOpenCount() == 0u);
+  BOOST_TEST(bob.pendingOpenCount() == 0u);
+  BOOST_REQUIRE_EQUAL(aliceL.received.size(), 1u);
+  BOOST_TEST(aliceL.received[0].data == B("bob-msg"));
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("alice-msg"));
+}
+
+// Regression (Scan #2 M1 deep audit): crossing simultaneous open where Bob's
+// HS_ACCEPT to Alice is dropped on the wire. Because OPEN_SENT + HS_OPEN also
+// records a PendingOpen, Bob's Leg 3 CHANNEL promotes Alice immediately with
+// zero handshake retry delay and zero STRAY_CHANNEL_PACKET abuse.
+BOOST_AUTO_TEST_CASE(TestRudpThreeWayCrossingOpenDroppedAcceptRecoversImmediately) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.handshakeRetryInterval = std::chrono::seconds(10); // prove no retry wait
+  cfg.rngSeed = 0x3F01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3F02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41251), bA = makeAddr(41252);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+
+  BOOST_REQUIRE(aliceL.push(alice, bA, 63, B("a-data"), true));
+  BOOST_REQUIRE(bobL.push(bob, aA, 63, B("b-data"), true));
+  alice.flush();
+  bob.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 2u); // [Alice OPEN, Bob OPEN]
+
+  // Deliver Alice's OPEN -> Bob (Bob sends HS_ACCEPT to Alice -> DROP IT!).
+  wire.deliverN(1, now += 1'000);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 2u); // [Bob OPEN, Bob HS_ACCEPT]
+  wire.queue.pop_back(); // drop Bob's HS_ACCEPT
+
+  // Now deliver Bob's OPEN -> Alice (Alice sends HS_ACCEPT -> Bob promotes ->
+  // Bob sends Leg 3 CHANNEL -> Alice promotes directly in OPEN_SENT!).
+  wire.deliverAll(now += 1'000);
+
+  BOOST_REQUIRE(alice.isEstablished(bA, 63));
+  BOOST_REQUIRE(bob.isEstablished(aA, 63));
+  BOOST_TEST(alice.sessionToken(bA, 63) == bob.sessionToken(aA, 63));
+  BOOST_TEST(aliceL.abuses.empty());
+  BOOST_TEST(bobL.abuses.empty());
+  BOOST_TEST(alice.pendingOpenCount() == 0u);
+  BOOST_TEST(bob.pendingOpenCount() == 0u);
+  BOOST_REQUIRE_EQUAL(aliceL.received.size(), 1u);
+  BOOST_TEST(aliceL.received[0].data == B("b-data"));
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 1u);
+  BOOST_TEST(bobL.received[0].data == B("a-data"));
+}
+
+// Regression (Scan #2 M1 deep audit): if a restarting peer sends HS_CLOSE for
+// its PendingOpen token before sending Leg 3 (while responder still holds the
+// old ESTABLISHED session), responder must consume the PendingOpen silently
+// without firing FORGED_SESSION_TOKEN_HS_CLOSE (which would IP-ban the peer).
+BOOST_AUTO_TEST_CASE(TestRudpThreeWayHsCloseForPendingRestartDoesNotTriggerAbuse) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0x3901;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3902;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41261), bA = makeAddr(41262);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  BOOST_REQUIRE(aliceL.push(alice, bA, 64, B("live"), true));
+  alice.tick(now);
+  wire.deliverAll(now);
+  BOOST_REQUIRE(bob.isEstablished(aA, 64));
+  const uint64_t oldTok = bob.sessionToken(aA, 64);
+
+  // Restarted peer sends fresh HS_OPEN to Bob; capture Bob's HS_ACCEPT token.
+  minx::Bytes openBody;
+  openBody.resize(openBody.max_size());
+  minx::Buffer ob(openBody);
+  ob.put<uint32_t>(64);
+  ob.put<uint8_t>(Rudp::HS_OPEN);
+  ob.put<uint64_t>(0x777788889999AAAAULL);
+  ob.put<uint32_t>(0xFFFFFFFFu);
+  ob.put<uint32_t>(0xFFFFFFFFu);
+  ob.put<uint32_t>(2 * 1024 * 1024);
+  ob.put<uint16_t>(1024);
+  ob.put<uint16_t>(0);
+  openBody.resize(ob.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, openBody);
+
+  wire.clearQueue();
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, openBody, now += 1'000);
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  BOOST_REQUIRE_EQUAL(bob.pendingOpenCount(), 1u);
+
+  // Extract new session_token from Bob's HS_ACCEPT wire packet.
+  const auto& accWire = wire.queue.front().bytes;
+  minx::ConstBuffer ab(accWire);
+  ab.setReadPos(MinxStdExtensions::KEY_SIZE + 4 + 1 + 8 + 4 + 4 + 4 + 2 + 2);
+  const uint64_t pendingTok = ab.get<uint64_t>();
+  BOOST_REQUIRE(pendingTok != oldTok);
+  wire.clearQueue();
+
+  // Peer closes the pending restart via HS_CLOSE(pendingTok) before Leg 3.
+  minx::Bytes closeBody;
+  closeBody.resize(closeBody.max_size());
+  minx::Buffer cb(closeBody);
+  cb.put<uint32_t>(64);
+  cb.put<uint8_t>(Rudp::HS_CLOSE);
+  cb.put<uint64_t>(pendingTok);
+  closeBody.resize(cb.getSize());
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, closeBody);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, closeBody, now += 1'000);
+
+  // PendingOpen consumed cleanly, live session untouched, ZERO abuse signals!
+  BOOST_TEST(bob.pendingOpenCount() == 0u);
+  BOOST_TEST(bob.isEstablished(aA, 64));
+  BOOST_TEST(bob.sessionToken(aA, 64) == oldTok);
+  BOOST_TEST(bobL.abuses.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

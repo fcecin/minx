@@ -663,6 +663,11 @@ private:
 
   // Bounded 3-way PendingOpen double-bucket helpers
   void maybeFlipPendingOpens();
+  std::optional<uint64_t> findPendingNonceLocal(
+    const SockAddr& peer, uint32_t channel_id,
+    std::optional<uint64_t> excludeNonce = std::nullopt);
+  void erasePendingOpensFor(const SockAddr& peer, uint32_t channel_id,
+                            uint64_t nonceLocal);
   void putPendingOpen(const SockAddr& peer, uint32_t channel_id,
                       uint64_t sessionToken, const PendingOpen& po);
   std::optional<PendingOpen> takePendingOpen(const SockAddr& peer,

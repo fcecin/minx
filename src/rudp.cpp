@@ -428,7 +428,11 @@ bool Rudp::registerChannel(const SockAddr& peer, uint32_t channel_id,
     return true;
   }
   cs->weInitiated = true;
-  cs->nonceLocal = rng_.next();
+  if (auto reused = findPendingNonceLocal(peer, channel_id)) {
+    cs->nonceLocal = *reused;
+  } else {
+    cs->nonceLocal = rng_.next();
+  }
   cs->handshakeState = HandshakeState::OPEN_SENT;
   cs->handshakeRetries = 0;
   cs->lastHandshakeAttemptUs = currentTimeUs_;
@@ -1729,6 +1733,45 @@ void Rudp::maybeFlipPendingOpens() {
   }
 }
 
+std::optional<uint64_t> Rudp::findPendingNonceLocal(
+    const SockAddr& peer, uint32_t channel_id,
+    std::optional<uint64_t> excludeNonce) {
+  maybeFlipPendingOpens();
+  auto scan = [&](const std::map<PendingOpenKey, PendingOpen>& bucket)
+      -> std::optional<uint64_t> {
+    for (auto it = bucket.lower_bound(PendingOpenKey{peer, channel_id, 0});
+         it != bucket.end() && it->first.peer == peer &&
+         it->first.channelId == channel_id;
+         ++it) {
+      if (!excludeNonce.has_value() || it->second.nonceLocal != *excludeNonce) {
+        return it->second.nonceLocal;
+      }
+    }
+    return std::nullopt;
+  };
+  if (auto found = scan(pendingOpensCur_)) {
+    return found;
+  }
+  return scan(pendingOpensPrev_);
+}
+
+void Rudp::erasePendingOpensFor(const SockAddr& peer, uint32_t channel_id,
+                                uint64_t nonceLocal) {
+  auto sweep = [&](std::map<PendingOpenKey, PendingOpen>& bucket) {
+    for (auto it = bucket.lower_bound(PendingOpenKey{peer, channel_id, 0});
+         it != bucket.end() && it->first.peer == peer &&
+         it->first.channelId == channel_id;) {
+      if (it->second.nonceLocal == nonceLocal) {
+        it = bucket.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
+  sweep(pendingOpensCur_);
+  sweep(pendingOpensPrev_);
+}
+
 void Rudp::putPendingOpen(const SockAddr& peer, uint32_t channel_id,
                           uint64_t sessionToken, const PendingOpen& po) {
   maybeFlipPendingOpens();
@@ -1867,12 +1910,18 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
       return;
     }
     if (cs->handshakeState != HandshakeState::ESTABLISHED) {
+      if (takePendingOpen(peer, channel_id, session_token)) {
+        return; // peer closed a pending simultaneous open before Leg 3
+      }
       LOGTRACE << "drop: HS_CLOSE in non-ESTABLISHED state" << VAR(channel_id)
                << VAR(static_cast<int>(cs->handshakeState));
       reportAbuse(peer, channel_id, AbuseSignal::STRAY_HS_CLOSE);
       return;
     }
     if (cs->sessionToken != session_token) {
+      if (takePendingOpen(peer, channel_id, session_token)) {
+        return; // restarting peer closed before sending Leg 3 CHANNEL packet
+      }
       LOGTRACE << "drop: HS_CLOSE with mismatched session_token"
                << VAR(channel_id);
       reportAbuse(peer, channel_id,
@@ -1940,12 +1989,27 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
         inboundCharged = false;
       } else if (cs->handshakeState == HandshakeState::OPEN_SENT) {
         // Simultaneous open: answer with HS_ACCEPT bound to both nonces without
-        // mutating channel state or leaving OPEN_SENT. A real simultaneous open
-        // converges when the peer's HS_ACCEPT (bound to our nonceLocal) arrives;
-        // a spoofed HS_OPEN cannot hijack sessionToken or flow parameters.
+        // mutating channel state or leaving OPEN_SENT, and record a PendingOpen
+        // sharing cs->nonceLocal so even if the peer's HS_ACCEPT is lost, the
+        // peer's Leg 3 CHANNEL packet promotes our existing OPEN_SENT channel
+        // directly. A spoofed HS_OPEN cannot forge Leg 3 (attacker is off-path
+        // and never learns cs->nonceLocal) and never alters flow parameters.
+        PendingOpen po;
+        po.nonceRemote = nonce;
+        po.nonceLocal = cs->nonceLocal;
+        const uint64_t tok = deriveSessionToken(po.nonceRemote, po.nonceLocal);
+        po.peerRate = peerRate;
+        po.peerBurst = peerBurst;
+        po.peerInitMaxData = peerInitMaxData;
+        po.peerInitRwndMsgs = peerInitRwndMsgs;
+        po.peerMaxAckDelayUnits = peerMaxAckDelayUnits;
+        // Bytes already charged directly to cs by onPacket / emitHandshakePacket.
+        po.openWireBytes = 0;
+        po.acceptWireBytes = 0;
+        po.chargedToExisting = false;
+        putPendingOpen(peer, channel_id, tok, po);
         emitHandshakePacket(peer, channel_id, cs, HS_ACCEPT, cs->nonceLocal,
-                            deriveSessionToken(nonce, cs->nonceLocal),
-                            /*chargeMetrics=*/true);
+                            tok, /*chargeMetrics=*/true);
         return;
       } else if (cs->handshakeState == HandshakeState::ESTABLISHED &&
                  cs->nonceRemote == nonce) {
@@ -1960,12 +2024,24 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
 
     // Unified 3-way handshake Leg 1 -> Leg 2 (both brand-new opens and
     // fresh-nonce peer restarts): stash a lightweight PendingOpen entry in the
-    // flipping double-bucket cache and reply HS_ACCEPT. Do not allocate a
-    // ChannelState, touch peers_, invoke onAccept(), or reflect data until
-    // Leg 3 (a CHANNEL packet carrying sessionToken) proves return-routability.
+    // flipping double-bucket cache and reply HS_ACCEPT. Reuse any live
+    // PendingOpen's local nonce for (peer, channel_id) (distinct from any
+    // active channel's nonceLocal) so simultaneous opens and staggered
+    // registerChannel() calls converge on one local nonce with no split-brain.
     PendingOpen po;
     po.nonceRemote = nonce;
-    po.nonceLocal = rng_.next();
+    const std::optional<uint64_t> excludeNonce =
+      cs ? std::optional<uint64_t>(cs->nonceLocal) : std::nullopt;
+    auto reused = findPendingNonceLocal(peer, channel_id, excludeNonce);
+    if (reused &&
+        (!cs || deriveSessionToken(nonce, *reused) != cs->sessionToken)) {
+      po.nonceLocal = *reused;
+    } else {
+      do {
+        po.nonceLocal = rng_.next();
+      } while ((excludeNonce.has_value() && po.nonceLocal == *excludeNonce) ||
+               (cs && deriveSessionToken(nonce, po.nonceLocal) == cs->sessionToken));
+    }
     const uint64_t token = deriveSessionToken(po.nonceRemote, po.nonceLocal);
     po.peerRate = peerRate;
     po.peerBurst = peerBurst;
@@ -2021,6 +2097,7 @@ void Rudp::promoteToEstablished(const SockAddr& peer, uint32_t channel_id,
   if (cs.handshakeState == HandshakeState::CLOSED)
     return;
   cs.handshakeState = HandshakeState::ESTABLISHED;
+  erasePendingOpensFor(peer, channel_id, cs.nonceLocal);
   cs.metrics.openedAtUs = currentTimeUs_;
   cs.metricsLastUpdateUs = currentTimeUs_;
 
@@ -2059,8 +2136,6 @@ void Rudp::promoteToEstablished(const SockAddr& peer, uint32_t channel_id,
 
   cs.closeReason = CloseReason::APPLICATION;
   updateZwpTimer(cs);
-  (void)peer;
-  (void)channel_id;
 }
 
 // ===========================================================================
@@ -2101,6 +2176,39 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
       reportAbuse(peer, channel_id, AbuseSignal::STRAY_CHANNEL_PACKET);
       return;
     }
+  } else if (cs->handshakeState == HandshakeState::OPEN_SENT) {
+    // Simultaneous open (staggered or crossing with dropped peer HS_ACCEPT):
+    // peer already promoted on our HS_ACCEPT and sent Leg 3 CHANNEL carrying
+    // the matching session_token. Promote our registered OPEN_SENT channel
+    // directly without firing onAccept() or PEER_RESTART.
+    if (dispatchDepth_ > 0)
+      return;
+    auto po = takePendingOpen(peer, channel_id, session_token);
+    if (!po || po->nonceLocal != cs->nonceLocal) {
+      LOGTRACE << "drop: channel packet on OPEN_SENT without matching PendingOpen"
+               << VAR(channel_id);
+      reportAbuse(peer, channel_id, AbuseSignal::STRAY_CHANNEL_PACKET);
+      return;
+    }
+    cs->lastActivityUs = currentTimeUs_;
+    cs->nonceRemote = po->nonceRemote;
+    cs->sessionToken = session_token;
+    initChannelBucket(*cs, po->peerRate, po->peerBurst);
+    cs->peerMaxDataBytes =
+      (po->peerInitMaxData > 0)
+        ? static_cast<uint64_t>(po->peerInitMaxData)
+        : static_cast<uint64_t>(config_.maxReorderBytesPerChannel);
+    cs->peerMaxMsgId =
+      (po->peerInitRwndMsgs > 0)
+        ? static_cast<uint32_t>(po->peerInitRwndMsgs)
+        : static_cast<uint32_t>(config_.maxReorderMessagesPerChannel);
+    cs->peerMaxAckDelayUs =
+      static_cast<uint64_t>(po->peerMaxAckDelayUnits) * ACK_DELAY_UNIT_US;
+    cs->metrics.bytesReceived += po->openWireBytes;
+    cs->metrics.bytesSent += po->acceptWireBytes;
+    promoteToEstablished(peer, channel_id, *cs);
+    if (cs->handshakeState != HandshakeState::ESTABLISHED)
+      return;
   } else if (cs->handshakeState != HandshakeState::ESTABLISHED) {
     LOGTRACE << "drop: channel packet on un-established channel"
              << VAR(static_cast<int>(cs->handshakeState));
