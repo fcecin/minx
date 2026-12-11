@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 LOG_MODULE_DISABLED("minx_proxy")
 
@@ -48,7 +49,13 @@ MinxProxy::MinxProxy(const tcp::endpoint& listenEp,
   LOGINFO << "proxy starting, upstream=" << upstreamEp
           << " channels=" << config.numChannels;
 
-  minx_.openSocket(upstreamEp.address(), 0, io_, io_);
+  const auto localUdpAddr =
+    upstreamEp.address().is_v6()
+      ? boost::asio::ip::address(boost::asio::ip::address_v6::any())
+      : boost::asio::ip::address(boost::asio::ip::address_v4::any());
+  if (minx_.openSocket(localUdpAddr, 0, io_, io_) == 0) {
+    throw std::runtime_error("MinxProxy: failed to open upstream UDP socket");
+  }
 
   channels_.resize(config_.numChannels);
   for (size_t i = 0; i < channels_.size(); ++i) {

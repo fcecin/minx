@@ -1552,4 +1552,39 @@ BOOST_AUTO_TEST_CASE(TestProxyChannelRecoveryAfterTimeout) {
   BOOST_TEST_MESSAGE("--- Proxy: Channel recovery after timeout complete ---");
 }
 
+// Regression (H1): MinxProxy must bind its local UDP socket to a protocol-matched
+// wildcard address (0.0.0.0 / ::), not the remote upstream IP, so pointing at a
+// non-local upstream IP does not fail with EADDRNOTAVAIL.
+BOOST_AUTO_TEST_CASE(TestProxyBindsWildcardUdpForRemoteUpstream) {
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.numChannels = 1;
+  proxyCfg.packetLossBps = 0;
+
+  // Non-local RFC 5737 TEST-NET-1 IPv4 upstream: binding to this IP directly fails.
+  const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
+  const auto remoteUpstream =
+    boost::asio::ip::udp::endpoint(asio::ip::make_address("192.0.2.1"), 9999);
+  BOOST_REQUIRE_NO_THROW({
+    minx::MinxProxy proxy(listenEp, remoteUpstream, proxyCfg);
+    BOOST_TEST(proxy.port() != 0u);
+    proxy.stop();
+  });
+
+  // Also verify IPv6 upstream end-to-end works through wildcard :: binding.
+  TestNode serverV6("ServerV6", "::1", 0, testServerConfig());
+  registerNode(serverV6);
+  serverV6.startNetwork(1);
+  serverV6.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                    const minx::MinxGetInfo& msg) {
+    serverV6.minx->sendInfo(addr, {0, serverV6.minx->generatePassword(),
+                                   msg.gpassword, 1, serverV6.key, {}});
+  };
+  const auto v6Upstream = boost::asio::ip::udp::endpoint(
+    asio::ip::make_address("::1"), serverV6.boundPort());
+  minx::MinxProxy proxyV6(listenEp, v6Upstream, proxyCfg);
+  waitForProxy([&]() { return proxyV6.hasCachedInfo(); }, 10);
+  BOOST_TEST(proxyV6.hasCachedInfo());
+  proxyV6.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
