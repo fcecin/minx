@@ -145,6 +145,9 @@ static Bytes readSliceBytes(ConstBuffer& buf, size_t len) {
 
 std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
                                                  uint64_t nowUs) {
+  if (pktNum < prunedFloor) {
+    return {false, false};
+  }
   if (ranges.empty()) {
     ranges.emplace_back(pktNum, pktNum);
     largestPkt = pktNum;
@@ -158,7 +161,7 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
     ranges[0].second = pktNum;
     largestPkt = pktNum;
     largestPktTimeUs = nowUs;
-    return {true, ranges.size() > 1};
+    return {true, false};
   }
 
   // Jump ahead of highest seen → gap created.
@@ -213,6 +216,19 @@ std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
     return {true, true};
   }
   return {false, false};
+}
+
+void Rudp::RxAckTracker::pruneBelow(uint32_t ackLargest) {
+  while (ranges.size() > 1 && ranges.back().second <= ackLargest) {
+    const uint32_t nextFloor =
+      (ranges.back().second < std::numeric_limits<uint32_t>::max())
+        ? (ranges.back().second + 1)
+        : ranges.back().second;
+    if (nextFloor > prunedFloor) {
+      prunedFloor = nextFloor;
+    }
+    ranges.pop_back();
+  }
 }
 
 // ===========================================================================
@@ -2039,6 +2055,8 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     uint64_t largestSentTimeUs = 0;
     uint32_t newlyAckedBytesTotal = 0;
     uint32_t largestNewlyAckedPkt = 0;
+    bool hasPruneAck = false;
+    uint32_t maxPruneAckLargest = 0;
 
     // Collect newly acknowledged packets (to feed CC cleanly in pkt order).
     struct AckedInfo {
@@ -2054,6 +2072,12 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
       while (it != cs->sentPackets.end() && it->first <= rHigh) {
         const uint32_t pNum = it->first;
         const SentPacket& sp = it->second;
+
+        if (sp.hasAckForPrune &&
+            (!hasPruneAck || sp.ackLargest > maxPruneAckLargest)) {
+          hasPruneAck = true;
+          maxPruneAckLargest = sp.ackLargest;
+        }
 
         if (pNum == ackLargest) {
           largestNewlyAcked = true;
@@ -2089,6 +2113,10 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
         }
         it = cs->sentPackets.erase(it);
       }
+    }
+
+    if (hasPruneAck) {
+      cs->rxAck.pruneBelow(maxPruneAckLargest);
     }
 
     if (!cs->hasLargestAcked || ackLargest > cs->largestAckedPkt) {
@@ -2250,7 +2278,7 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     const bool immediateAck =
       isProbe || !cs->hasSentAnything || (maxAckDelayUs_ == 0) ||
       pktOutOfOrderOrGap || receivedOutOfOrderMsg ||
-      cs->rxAck.hasGap() || (cs->ackElicitingSinceLastAck >= 2);
+      (cs->ackElicitingSinceLastAck >= 2);
     if (!cs->ackPending) {
       cs->ackPending = true;
       cs->ackDeadlineUs =
@@ -2634,6 +2662,12 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
     sp.wireBytes = wireSize;
     sp.ackEliciting = ackEliciting;
     sp.inFlight = inFlight;
+    if (ackRangesToWrite > 0 &&
+        (ackRangesToWrite == cs.rxAck.ranges.size() ||
+         ackRangesToWrite >= MAX_ACK_RANGES)) {
+      sp.hasAckForPrune = true;
+      sp.ackLargest = cs.rxAck.ranges[0].second;
+    }
     sp.msgIds = std::move(carriedIds);
     cs.sentPackets.emplace(pktNum, std::move(sp));
     if (inFlight) {

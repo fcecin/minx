@@ -4616,4 +4616,128 @@ BOOST_AUTO_TEST_CASE(TestRudpNegotiatesPeerMaxAckDelay) {
                << st->srttUs << " us)");
 }
 
+// Regression: once a peer acknowledges our ACK-carrying packet, lower SACK
+// ranges must be pruned (RFC 9000 §13.2.4), and strictly in-order packets
+// after a recovered hole must not permanently force immediate ACKs.
+BOOST_AUTO_TEST_CASE(TestRudpSackRangePruningAndInOrderDelayedAck) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(100); // 25ms delayed ACK
+  cfg.rngSeed = 0xAA40;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA41;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(40940), bA = makeAddr(40941);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 9) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 9));
+  BOOST_REQUIRE(bob.isEstablished(aA, 9));
+
+  // Warmup so both sides have hasSentAnything == true.
+  now = 50'000;
+  alice.tick(now);
+  BOOST_REQUIRE(alice.push(bA, 9, B("w0"), true));
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  bob.tick(now + 30'000);
+  wire.deliverAll(now += 35'000);
+
+  // Alice sends 5 individual packets; drop packet #2 to create a SACK gap
+  // (3 packets after the hole triggers immediate RFC 9002 fast retransmit).
+  now = 100'000;
+  alice.tick(now);
+  for (int i = 1; i <= 5; ++i) {
+    const std::string label = "m" + std::to_string(i);
+    BOOST_REQUIRE(alice.push(bA, 9, B(label.c_str()), true));
+    alice.flush();
+  }
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 5u);
+  wire.queue.erase(wire.queue.begin() + 1); // drop m2
+
+  // Deliver m1, m3, m4, m5 to bob; bob's rxAck now has 2 ranges.
+  now = 105'000;
+  wire.deliverN(4, now);
+  // Drain any immediate ACK bob emitted on seeing the gap.
+  wire.queue.clear();
+
+  // Bob sends a reliable reply carrying the 2-range SACK block.
+  bob.tick(now);
+  BOOST_REQUIRE(bob.push(aA, 9, B("reply1"), true));
+  bob.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  const auto& bobReply = wire.queue.front().bytes;
+  BOOST_REQUIRE_GE(bobReply.size(), 49u);
+  BOOST_REQUIRE((static_cast<uint8_t>(bobReply[24]) & 0x01u) != 0); // FLAG_HAS_ACK
+  BOOST_CHECK_EQUAL(static_cast<uint8_t>(bobReply[46]), 2u);        // 2 SACK ranges
+
+  // Deliver bob's reply to alice -> alice retransmits m2 AND ACKs bob's reply!
+  now = 110'000;
+  wire.deliverN(1, now);
+  alice.tick(now + 1'000);
+  alice.flush();
+  BOOST_REQUIRE(!wire.queue.empty());
+
+  // Deliver alice's retransmit + ACK-of-ACK to bob.
+  now = 115'000;
+  wire.deliverAll(now);
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 6u); // w0 + m1..m5 all delivered!
+
+  // Flush bob's pending ACK (if any) so bob is idle before the delayed-ACK check.
+  bob.tick(150'000);
+  wire.deliverAll(155'000);
+  BOOST_REQUIRE(wire.queue.empty());
+
+  // Bob sends another reply: its ACK block must now have been pruned to 1 range!
+  bob.tick(200'000);
+  BOOST_REQUIRE(bob.push(aA, 9, B("reply2"), true));
+  bob.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  const auto& bobReply2 = wire.queue.front().bytes;
+  BOOST_REQUIRE_GE(bobReply2.size(), 49u);
+  BOOST_REQUIRE((static_cast<uint8_t>(bobReply2[24]) & 0x01u) != 0);
+  BOOST_CHECK_EQUAL(static_cast<uint8_t>(bobReply2[46]), 1u); // pruned to 1 range!
+  wire.deliverAll(205'000);
+
+  // Now also verify that even when a receiver has an unpruned gap (unidirectional
+  // loss where bob never sends reliable data back), once the hole is filled by a
+  // retransmit, a single subsequent in-order packet is NOT immediately ACKed.
+  alice.tick(300'000);
+  bob.tick(300'000);
+  wire.deliverAll(305'000);
+  wire.queue.clear();
+
+  alice.tick(400'000);
+  BOOST_REQUIRE(alice.push(bA, 9, B("u1"), true));
+  alice.flush();
+  BOOST_REQUIRE(alice.push(bA, 9, B("u2"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 2u);
+  wire.queue.erase(wire.queue.begin()); // drop u1, leave u2 -> gap in bob's rxAck
+  wire.deliverAll(405'000);             // bob immediately ACKs u2, alice gets SACK
+  alice.tick(500'000);                  // alice PTOs/retransmits u1
+  alice.flush();
+  wire.deliverAll(505'000);             // bob receives u1 -> reorderBuf empties!
+  bob.tick(540'000);                    // drain bob's ACK for u1
+  wire.deliverAll(545'000);
+  BOOST_REQUIRE(wire.queue.empty());
+
+  // Send one single in-order packet: bob still has a pktNum gap from dropped u1,
+  // yet must delay this ACK rather than immediate-ACKing forever.
+  alice.tick(600'000);
+  BOOST_REQUIRE(alice.push(bA, 9, B("u3"), true));
+  alice.flush();
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+  wire.deliverN(1, 605'000);
+  BOOST_TEST(wire.queue.empty(),
+             "Bob must delay ACK on strictly in-order packet after gap healed");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

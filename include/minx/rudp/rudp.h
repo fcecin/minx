@@ -439,6 +439,8 @@ private:
     uint32_t wireBytes = 0;
     bool ackEliciting = false;
     bool inFlight = false;
+    bool hasAckForPrune = false;
+    uint32_t ackLargest = 0;
     std::vector<uint32_t> msgIds;
   };
 
@@ -449,11 +451,15 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     uint32_t largestPkt = 0;
     uint64_t largestPktTimeUs = 0;
+    uint32_t prunedFloor = 0; // pktNums < prunedFloor already ACKed-of-ACKed
 
     bool empty() const noexcept { return ranges.empty(); }
     bool hasGap() const noexcept { return ranges.size() > 1; }
     // Returns {isNewPacket, isOutOfOrderOrGap}.
     std::pair<bool, bool> record(uint32_t pktNum, uint64_t nowUs);
+    // Prune lower ACK ranges whose packets were already reported in an ACK
+    // frame acknowledged by the peer (RFC 9000 §13.2.4).
+    void pruneBelow(uint32_t ackLargest);
   };
 
   struct ChannelState {
