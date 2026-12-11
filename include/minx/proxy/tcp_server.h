@@ -78,6 +78,7 @@ private:
   std::deque<FrameBuf> writeQueue_;
   std::vector<FrameBuf> framePool_;
   static constexpr size_t FRAME_POOL_MAX_SIZE = 1024;
+  static constexpr size_t WRITE_QUEUE_MAX_SIZE = 1024;
 };
 
 class TcpServer {
@@ -86,11 +87,12 @@ public:
             const boost::asio::ip::tcp::endpoint& listenEp,
             TcpServerHandler& handler, size_t maxMsgSize,
             size_t maxClients = 1000);
+  ~TcpServer();
 
   void stop();
   size_t clientCount() const { return sessions_.size(); }
   boost::asio::io_context& io() { return io_; }
-  uint16_t port() const { return acceptor_.local_endpoint().port(); }
+  uint16_t port() const { return port_; }
 
 private:
   friend class TcpSession;
@@ -103,6 +105,8 @@ private:
   TcpServerHandler& handler_;
   size_t maxClients_;
   size_t maxMsgSize_;
+  uint16_t port_ = 0;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   std::unordered_set<TcpSessionPtr> sessions_;
 };
 

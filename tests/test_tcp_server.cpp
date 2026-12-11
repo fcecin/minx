@@ -476,4 +476,37 @@ BOOST_AUTO_TEST_CASE(TestCloseFromOnMessageRemovesSessionAndFreesSlot) {
   server.stop();
 }
 
+// Regression (H4): a stalled reader that causes TcpSession::writeQueue_ to
+// exceed its cap must be closed instead of growing memory unboundedly, and
+// ~TcpServer() must clean up without requiring an explicit stop() call.
+BOOST_AUTO_TEST_CASE(TestSlowReaderWriteQueueCapAndDestructorCleanup) {
+  asio::io_context io;
+  SpyHandler handler;
+  {
+    minx::TcpServer server(io, anyEp(), handler, TEST_MAX_MSG_SIZE);
+    const uint16_t port = server.port();
+
+    TestTcpClient stalled(io);
+    stalled.connect(port);
+    pollUntil(io, [&]() { return handler.connects == 1; });
+    BOOST_REQUIRE_EQUAL(server.clientCount(), 1u);
+
+    // Push more frames than WRITE_QUEUE_MAX_SIZE (1024) without polling/reading
+    // on the client; the session must close on overflow.
+    std::vector<uint8_t> payload(64, 0x5A);
+    for (int i = 0; i < 1100; ++i) {
+      handler.lastSession->send(payload);
+      if (handler.lastSession->isClosed())
+        break;
+    }
+    BOOST_TEST(handler.lastSession->isClosed());
+    BOOST_CHECK_EQUAL(server.clientCount(), 0u);
+    BOOST_CHECK_EQUAL(handler.disconnects.load(), 1);
+    stalled.close();
+    // Deliberately omit server.stop(): ~TcpServer() must clean up cleanly.
+  }
+  // Polling io_context after ~TcpServer() must not invoke dangling handlers.
+  io.poll();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
