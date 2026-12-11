@@ -2006,12 +2006,16 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     ackRanges[0] = {low, ackLargest};
     uint32_t cursor = low;
     uint8_t validRanges = 1;
+    bool stopped = false;
     for (uint8_t i = 1; i < ackRangeCount; ++i) {
       const uint16_t gapMinus1 = buf.get<uint16_t>();
       const uint16_t rangeLen = buf.get<uint16_t>();
+      if (stopped)
+        continue;
       const uint64_t gap = static_cast<uint64_t>(gapMinus1) + 1;
       if (static_cast<uint64_t>(cursor) < gap + 1) {
         // Consume remaining bytes already verified above, stop recording ranges.
+        stopped = true;
         continue;
       }
       const uint32_t high = static_cast<uint32_t>(cursor - gap - 1);
@@ -2414,6 +2418,24 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   const bool haveRxPkts = !cs.rxAck.empty();
   const size_t availableRanges =
     haveRxPkts ? std::min(cs.rxAck.ranges.size(), MAX_ACK_RANGES) : 0;
+  // Count how many leading ranges can be wire-encoded with uint16_t spans/gaps.
+  // Once a range's span exceeds uint16_t max, its encoded length is clamped so
+  // any following range's gap would decode from the wrong cursor.
+  size_t encodableRanges = availableRanges > 0 ? 1 : 0;
+  for (size_t i = 1; i < availableRanges; ++i) {
+    const uint32_t prevHigh = cs.rxAck.ranges[i - 1].second;
+    const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
+    if (prevHigh - prevLow > std::numeric_limits<uint16_t>::max())
+      break;
+    const uint32_t curHigh = cs.rxAck.ranges[i].second;
+    if (static_cast<uint64_t>(prevLow) <=
+        static_cast<uint64_t>(curHigh) + 1)
+      break;
+    const uint64_t gap = static_cast<uint64_t>(prevLow) - curHigh - 1;
+    if (gap == 0 || gap - 1 > std::numeric_limits<uint16_t>::max())
+      break;
+    ++encodableRanges;
+  }
 
   // Peek the size of the first reliable message we want to send so we know
   // how many ACK ranges can piggyback without crowding out a full-MTU msg.
@@ -2447,23 +2469,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
     if (maxAckBudget >= ACK_BASE_SIZE) {
       const size_t extraFit =
         (maxAckBudget - ACK_BASE_SIZE) / ACK_EXTRA_RANGE_SIZE;
-      ackRangesToWrite = std::min(availableRanges, 1 + extraFit);
-    }
-    // Validate gap encoding won't exceed uint16; trim ackRangesToWrite if needed.
-    if (ackRangesToWrite > 1) {
-      size_t validCount = 1;
-      for (size_t i = 1; i < ackRangesToWrite; ++i) {
-        const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
-        const uint32_t curHigh = cs.rxAck.ranges[i].second;
-        if (static_cast<uint64_t>(prevLow) <=
-            static_cast<uint64_t>(curHigh) + 1)
-          break;
-        const uint64_t gap = static_cast<uint64_t>(prevLow) - curHigh - 1;
-        if (gap == 0 || gap - 1 > std::numeric_limits<uint16_t>::max())
-          break;
-        ++validCount;
-      }
-      ackRangesToWrite = validCount;
+      ackRangesToWrite = std::min(encodableRanges, 1 + extraFit);
     }
     if (ackRangesToWrite > 0) {
       ackBlockSize =
@@ -2474,8 +2480,8 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
   // If we have multiple SACK ranges AND an ACK is actively due AND we had to
   // truncate ranges to fit a huge message, emit a dedicated tiny ACK-only
   // packet first so the peer gets complete SACK visibility without delay!
-  if (!ackOnly && cs.ackPending && availableRanges > ackRangesToWrite &&
-      availableRanges > 1) {
+  if (!ackOnly && cs.ackPending && encodableRanges > ackRangesToWrite &&
+      encodableRanges > 1) {
     emitOnePacket(peer, channel_id, cs, /*ackOnly=*/true, /*isProbe=*/false);
     if (cs.handshakeState != HandshakeState::ESTABLISHED)
       return false;
@@ -2663,7 +2669,7 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
     sp.ackEliciting = ackEliciting;
     sp.inFlight = inFlight;
     if (ackRangesToWrite > 0 &&
-        (ackRangesToWrite == cs.rxAck.ranges.size() ||
+        (ackRangesToWrite == encodableRanges ||
          ackRangesToWrite >= MAX_ACK_RANGES)) {
       sp.hasAckForPrune = true;
       sp.ackLargest = cs.rxAck.ranges[0].second;

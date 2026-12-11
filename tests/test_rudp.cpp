@@ -4740,4 +4740,155 @@ BOOST_AUTO_TEST_CASE(TestRudpSackRangePruningAndInOrderDelayedAck) {
              "Bob must delay ACK on strictly in-order packet after gap healed");
 }
 
+// Helper: build a valid RUDP v1 CHANNEL packet carrying an explicit ACK block
+// (no reliable messages) and valid CRC32C trailer.
+static Bytes buildRawChannelAckPkt(
+    uint32_t cid, uint64_t sessionToken, uint32_t pktNum, uint8_t flags,
+    uint32_t ackLargest, uint16_t firstLen,
+    const std::vector<std::pair<uint16_t, uint16_t>>& extraRanges) {
+  Bytes pkt;
+  pkt.resize(pkt.max_size());
+  minx::Buffer buf(pkt);
+  buf.put<uint64_t>(Rudp::KEY_V1_CHANNEL);
+  buf.put<uint32_t>(cid);
+  buf.put<uint64_t>(sessionToken);
+  buf.put<uint32_t>(pktNum);
+  buf.put<uint8_t>(flags);
+  buf.put<uint64_t>(262144); // max_data
+  buf.put<uint16_t>(256);    // rwnd_msgs
+  buf.put<uint32_t>(0);      // solid_ack
+  buf.put<uint8_t>(0);       // reliable_count
+  if (flags & 0x01u) {
+    buf.put<uint32_t>(ackLargest);
+    buf.put<uint16_t>(0); // delay_units
+    buf.put<uint8_t>(static_cast<uint8_t>(1 + extraRanges.size()));
+    buf.put<uint16_t>(firstLen);
+    for (const auto& [gapMinus1, rLen] : extraRanges) {
+      buf.put<uint16_t>(gapMinus1);
+      buf.put<uint16_t>(rLen);
+    }
+  }
+  pkt.resize(buf.getSize());
+  const uint32_t crc = ::crc32c_value(
+    reinterpret_cast<const uint8_t*>(pkt.data()), pkt.size());
+  const size_t oldSz = pkt.size();
+  pkt.resize(oldSz + Rudp::CRC_SIZE);
+  minx::Buffer tail(pkt);
+  tail.setWritePos(oldSz);
+  tail.put<uint32_t>(crc);
+  return pkt;
+}
+
+// Regression:
+// 1) Decoder must stop parsing further ACK ranges once a gap underflows cursor
+//    (instead of `continue`ing and fabricating ranges against a stale cursor).
+// 2) Encoder must stop emitting further SACK ranges once a preceding range span
+//    exceeds uint16_t max (whose wire length is clamped).
+BOOST_AUTO_TEST_CASE(TestRudpSackRangeClampAndDecoderUnderflow) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(100);
+  cfg.maxChannelsPerPeer = 2;
+  cfg.rngSeed = 0xAA50;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA51;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(40950), bA = makeAddr(40951);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 11) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 11));
+  BOOST_REQUIRE(bob.isEstablished(aA, 11));
+
+  // Extract session_token and initial pkt_num from an Alice CHANNEL packet.
+  now = 50'000;
+  alice.tick(now);
+  for (int i = 1; i <= 5; ++i) {
+    const std::string s = "d" + std::to_string(i);
+    BOOST_REQUIRE(alice.push(bA, 11, B(s.c_str()), true));
+    alice.flush();
+  }
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 5u);
+  const auto& firstPkt = wire.queue.front().bytes;
+  minx::ConstBuffer hdr(firstPkt);
+  hdr.setReadPos(12);
+  const uint64_t sessionToken = hdr.get<uint64_t>();
+  const uint32_t pkt1 = hdr.get<uint32_t>(); // first data packet
+  const uint32_t pkt5 = pkt1 + 4;
+
+  // Drop packets 1..4 on the wire so Bob has NOT received d1..d4; deliver only d5.
+  wire.queue.erase(wire.queue.begin(), wire.queue.begin() + 4);
+  wire.deliverN(1, now += 5'000);
+  wire.queue.clear(); // discard Bob's real ACK
+
+  // Part 1 (Decoder underflow): send Alice a 3-range ACK where range 0 = [pkt5, pkt5],
+  // range 1 has gap > pkt5 (underflows cursor), and range 2 has gap=1, len=3
+  // which previously decoded against stale cursor=pkt5 as [pkt1..pkt3] and falsely
+  // acknowledged d1..d3!
+  const Bytes badAck = buildRawChannelAckPkt(
+    11, sessionToken, /*pktNum=*/10, /*flags=*/0x01u,
+    /*ackLargest=*/pkt5, /*firstLen=*/0,
+    {{/*gapMinus1=*/1000, /*rLen=*/0}, {/*gapMinus1=*/0, /*rLen=*/3}});
+  alice.onPacket(bA, Rudp::KEY_V1_CHANNEL,
+                 Bytes(badAck.begin() + 8, badAck.end()), now += 5'000);
+
+  // Advance Alice so PTO / loss recovery retransmits all unacked messages d1..d4.
+  for (int step = 0; step < 5; ++step) {
+    now += 200'000;
+    alice.tick(now);
+    wire.deliverAll(now += 5'000);
+    bob.tick(now + 30'000);
+    wire.deliverAll(now += 35'000);
+  }
+  // If d1..d3 had been falsely ACKed by range 2, Bob would be missing them forever.
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 5u);
+  for (int i = 0; i < 5; ++i) {
+    const std::string expected = "d" + std::to_string(i + 1);
+    BOOST_TEST(bobL.received[i].data == B(expected.c_str()));
+  }
+
+  // Part 2 (Encoder clamp-and-stop): build a second channel where Bob receives
+  // pkt 10 (gap at 11..99) followed by contiguous pkts 100..65636 (span = 65536
+  // > UINT16_MAX). Bob's emitted ACK must emit ONLY 1 range (stopping at the
+  // clamped range instead of emitting a shifted second range).
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 12) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 12));
+  BOOST_REQUIRE(bob.isEstablished(aA, 12));
+
+  BOOST_REQUIRE(alice.push(bA, 12, B("tok"), true));
+  alice.flush();
+  BOOST_REQUIRE(!wire.queue.empty());
+  minx::ConstBuffer hdr2(wire.queue.front().bytes);
+  hdr2.setReadPos(12);
+  const uint64_t tok2 = hdr2.get<uint64_t>();
+  wire.queue.clear();
+
+  auto feedBobPkt = [&](uint32_t pnum, uint8_t flags) {
+    const Bytes raw =
+      buildRawChannelAckPkt(12, tok2, pnum, flags, 0, 0, {});
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, Bytes(raw.begin() + 8, raw.end()),
+                 now);
+  };
+  feedBobPkt(10, 0x00u); // lower range [10, 10]
+  for (uint32_t p = 100; p <= 100 + 65536; ++p) {
+    feedBobPkt(p, (p == 100 + 65536) ? 0x06u : 0x00u); // final pkt is PROBE|ACK_ELICITING
+  }
+  bob.flush();
+  BOOST_REQUIRE(!wire.queue.empty());
+  const auto& clampAck = wire.queue.back().bytes;
+  BOOST_REQUIRE_GE(clampAck.size(), 49u);
+  BOOST_REQUIRE((static_cast<uint8_t>(clampAck[24]) & 0x01u) != 0);
+  // Must stop at 1 range rather than emitting range [10,10] after clamped range 0.
+  BOOST_CHECK_EQUAL(static_cast<uint8_t>(clampAck[46]), 1u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
