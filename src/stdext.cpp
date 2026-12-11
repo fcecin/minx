@@ -12,6 +12,10 @@ MinxStdExtensions::~MinxStdExtensions() { LOGTRACE << "~MinxStdExtensions"; }
 void MinxStdExtensions::registerExtension(uint64_t key, ExtHandler handler) {
   uint64_t masked = key & KEY_MASK;
   LOGTRACE << "registerExtension" << VAR(HEXU64(masked));
+  if (!handler) {
+    table_.erase(masked);
+    return;
+  }
   table_[masked] = std::move(handler);
 }
 

@@ -40,7 +40,7 @@ public:
   }
 
   static inline uint64_t readKey(const Bytes& data, size_t offset = 0) {
-    if (data.size() < offset + KEY_SIZE)
+    if (offset > data.size() || data.size() - offset < KEY_SIZE)
       return 0;
     uint64_t be;
     std::memcpy(&be, data.data() + offset, KEY_SIZE);

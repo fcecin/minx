@@ -639,4 +639,21 @@ BOOST_AUTO_TEST_CASE(TestStdExtensionsBuilderDispatch) {
   BOOST_TEST_MESSAGE("--- StdExtensions Builder Dispatch Test Complete ---");
 }
 
+BOOST_AUTO_TEST_CASE(TestStdExtensionsBoundsAndNullHandler) {
+  using SE = minx::MinxStdExtensions;
+  minx::Bytes buf;
+  SE::appendKey(buf, 0x0102CE53AABBCCDDULL);
+  // Large offset must not wrap offset + KEY_SIZE and read out of bounds.
+  BOOST_TEST(SE::readKey(buf, std::numeric_limits<size_t>::max() - 3) == 0u);
+  BOOST_TEST(SE::readKey(buf, buf.size()) == 0u);
+
+  // Registering an empty handler must not leave a callable that throws
+  // std::bad_function_call on dispatch.
+  SE stdExt;
+  stdExt.registerExtension(0xCE53AABBCCDDULL, nullptr);
+  BOOST_TEST(stdExt.size() == 0u);
+  auto handler = std::move(stdExt).build();
+  BOOST_CHECK_NO_THROW(handler(minx::SockAddr{}, buf));
+}
+
 BOOST_AUTO_TEST_SUITE_END()
