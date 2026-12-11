@@ -199,4 +199,30 @@ BOOST_AUTO_TEST_CASE(TestConcurrentUpdatesAreCounted) {
              "the packet after the budget must be rejected");
 }
 
+// Regression: BucketCache must expire entries on get()/erase() and clear both
+// buckets after >= 2 * autoFlipSecs idle, so IPFilter bans and tickets expire
+// even with no subsequent writes.
+BOOST_AUTO_TEST_CASE(TestBucketCacheAndIPFilterExpireOnIdle) {
+  BucketCache<uint64_t, int> kv(100, /*autoFlipSecs=*/1);
+  BucketCache<uint64_t, void> ks(100, /*autoFlipSecs=*/1);
+  IPFilter ipFilter(100, /*durationSecs=*/1);
+
+  const address badIp = make_address("198.51.100.7");
+  kv.put(1, 42);
+  ks.put(1);
+  ipFilter.reportIP(badIp);
+
+  BOOST_TEST(kv.get(1).value_or(0) == 42);
+  BOOST_TEST(ks.get(1) == true);
+  BOOST_TEST(ipFilter.checkIP(badIp) == true);
+
+  // Sleep > 2 * autoFlipSecs with no writes at all.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2100));
+
+  BOOST_TEST(!kv.get(1).has_value(), "KV entry must expire on get()");
+  BOOST_TEST(ks.erase(1) == false, "Set entry must expire on erase()");
+  BOOST_TEST(ipFilter.checkIP(badIp) == false,
+             "IPFilter ban must expire without further reportIP() calls");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

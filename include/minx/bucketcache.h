@@ -2,6 +2,8 @@
 #define _MINXBUCKETCACHE_H_
 
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -23,8 +25,8 @@ public:
    * (disabled).
    */
   explicit BucketCache(uint64_t cacheSize, int64_t autoFlipSecs = 0)
-      : cacheSize_(cacheSize), activeBucket_(0), autoFlipSecs_(autoFlipSecs),
-        lastFlipSecs_(now()) {}
+      : cacheSize_(cacheSize), activeBucket_(0), autoFlip_(autoFlipSecs),
+        lastFlip_(std::chrono::steady_clock::now()) {}
 
   /**
    * Save an entry in the cache, possibly causing a bucket clear and flip.
@@ -71,6 +73,7 @@ public:
    */
   std::optional<V> get(const K& key) const {
     std::scoped_lock lock(cacheMutex_);
+    checkFlip();
     for (int i = 0; i < 2; ++i) {
       const auto& bucket = cache_[(activeBucket_ + i) % 2];
       auto it = bucket.find(key);
@@ -88,6 +91,7 @@ public:
    */
   bool erase(const K& key) {
     std::scoped_lock lock(cacheMutex_);
+    checkFlip();
     bool erased = false;
     for (int i = 0; i < 2; ++i) {
       auto& bucket = cache_[i];
@@ -112,6 +116,7 @@ public:
       cache_[0].clear();
       cache_[1].clear();
       activeBucket_ = 0;
+      lastFlip_ = std::chrono::steady_clock::now();
     }
   }
 
@@ -123,15 +128,23 @@ public:
     cache_[0].clear();
     cache_[1].clear();
     activeBucket_ = 0;
+    lastFlip_ = std::chrono::steady_clock::now();
   }
 
 private:
-  void checkFlip() {
-    if (autoFlipSecs_ > 0) {
-      int64_t nowSecs = now();
-      if (nowSecs - lastFlipSecs_ >= autoFlipSecs_) {
-        lastFlipSecs_ = nowSecs;
-        flip();
+  void checkFlip() const {
+    if (autoFlip_.count() > 0) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto elapsed = now - lastFlip_;
+      if (elapsed >= autoFlip_ * 2) {
+        cache_[0].clear();
+        cache_[1].clear();
+        activeBucket_ = 0;
+        lastFlip_ = now;
+      } else if (elapsed >= autoFlip_) {
+        activeBucket_ = 1 - activeBucket_;
+        cache_[activeBucket_].clear();
+        lastFlip_ += autoFlip_;
       }
     }
   }
@@ -139,21 +152,15 @@ private:
   void flip() {
     activeBucket_ = 1 - activeBucket_;
     cache_[activeBucket_].clear();
-    lastFlipSecs_ = now();
-  }
-
-  int64_t now() {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
+    lastFlip_ = std::chrono::steady_clock::now();
   }
 
   uint64_t cacheSize_;
   mutable std::mutex cacheMutex_;
-  std::array<std::unordered_map<K, V, Hasher, KeyEqual>, 2> cache_;
-  uint64_t activeBucket_;
-  int64_t autoFlipSecs_;
-  int64_t lastFlipSecs_;
+  mutable std::array<std::unordered_map<K, V, Hasher, KeyEqual>, 2> cache_;
+  mutable uint64_t activeBucket_;
+  std::chrono::seconds autoFlip_;
+  mutable std::chrono::steady_clock::time_point lastFlip_;
 };
 
 /**
@@ -171,8 +178,8 @@ public:
    * (disabled).
    */
   explicit BucketCache(uint64_t cacheSize, int64_t autoFlipSecs = 0)
-      : cacheSize_(cacheSize), activeBucket_(0), autoFlipSecs_(autoFlipSecs),
-        lastFlipSecs_(now()) {}
+      : cacheSize_(cacheSize), activeBucket_(0), autoFlip_(autoFlipSecs),
+        lastFlip_(std::chrono::steady_clock::now()) {}
 
   /**
    * Save an element in the cache, possibly causing a bucket clear and flip.
@@ -214,6 +221,7 @@ public:
    */
   bool get(const E& element) const {
     std::scoped_lock lock(cacheMutex_);
+    checkFlip();
     for (int i = 0; i < 2; ++i) {
       const auto& bucket = cache_[(activeBucket_ + i) % 2];
       if (bucket.count(element)) {
@@ -230,6 +238,7 @@ public:
    */
   bool erase(const E& element) {
     std::scoped_lock lock(cacheMutex_);
+    checkFlip();
     bool erased = false;
     for (int i = 0; i < 2; ++i) {
       auto& bucket = cache_[i];
@@ -254,6 +263,7 @@ public:
       cache_[0].clear();
       cache_[1].clear();
       activeBucket_ = 0;
+      lastFlip_ = std::chrono::steady_clock::now();
     }
   }
 
@@ -265,15 +275,23 @@ public:
     cache_[0].clear();
     cache_[1].clear();
     activeBucket_ = 0;
+    lastFlip_ = std::chrono::steady_clock::now();
   }
 
 private:
-  void checkFlip() {
-    if (autoFlipSecs_ > 0) {
-      int64_t nowSecs = now();
-      if (nowSecs - lastFlipSecs_ >= autoFlipSecs_) {
-        lastFlipSecs_ = nowSecs;
-        flip();
+  void checkFlip() const {
+    if (autoFlip_.count() > 0) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto elapsed = now - lastFlip_;
+      if (elapsed >= autoFlip_ * 2) {
+        cache_[0].clear();
+        cache_[1].clear();
+        activeBucket_ = 0;
+        lastFlip_ = now;
+      } else if (elapsed >= autoFlip_) {
+        activeBucket_ = 1 - activeBucket_;
+        cache_[activeBucket_].clear();
+        lastFlip_ += autoFlip_;
       }
     }
   }
@@ -281,21 +299,15 @@ private:
   void flip() {
     activeBucket_ = 1 - activeBucket_;
     cache_[activeBucket_].clear();
-    lastFlipSecs_ = now();
-  }
-
-  int64_t now() const {
-    return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
+    lastFlip_ = std::chrono::steady_clock::now();
   }
 
   uint64_t cacheSize_;
   mutable std::mutex cacheMutex_;
-  std::array<std::unordered_set<E, Hasher, KeyEqual>, 2> cache_;
-  uint64_t activeBucket_;
-  int64_t autoFlipSecs_;
-  int64_t lastFlipSecs_;
+  mutable std::array<std::unordered_set<E, Hasher, KeyEqual>, 2> cache_;
+  mutable uint64_t activeBucket_;
+  std::chrono::seconds autoFlip_;
+  mutable std::chrono::steady_clock::time_point lastFlip_;
 };
 
 #endif
