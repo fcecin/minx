@@ -5459,4 +5459,61 @@ BOOST_AUTO_TEST_CASE(TestRudpSpoofedHsOpenDuringOpenSentDoesNotPoisonSession) {
   BOOST_TEST(bobL.received[0].data == B("real-payload"));
 }
 
+// Regression (Fable #4): per-channel token bucket must carry packet debt so
+// sustained throughput actually matches perChannelBytesPerSecond instead of
+// letting each full packet pass after only 1 byte of refill.
+BOOST_AUTO_TEST_CASE(TestRudpTokenBucketEnforcesSustainedRate) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(1);
+  cfg.perChannelBytesPerSecond = 10'000; // 10 KB/s
+  cfg.perChannelBurstBytes = 2'000;      // 2 KB burst
+  cfg.rngSeed = 0xFA04;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xFA05;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41104), bA = makeAddr(41105);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 42) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 1'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 42));
+
+  // Queue 100 KB of reliable data (far more than 2s * 10 KB/s = 20 KB).
+  const Bytes chunk = Bn('R', Rudp::MAX_MESSAGE_SIZE);
+  for (int i = 0; i < 100; ++i) {
+    BOOST_REQUIRE(alice.push(bA, 42, chunk, true));
+  }
+
+  const auto startMetrics = alice.metricsFor(bA, 42);
+  BOOST_REQUIRE(startMetrics.has_value());
+  const uint64_t startSent = startMetrics->bytesSent;
+
+  // Run 2.0 seconds of 1 ms ticks with immediate ACK clocking.
+  for (int ms = 0; ms < 2000; ++ms) {
+    now += 1'000;
+    alice.tick(now);
+    wire.deliverAll(now);
+    bob.tick(now);
+    wire.deliverAll(now);
+  }
+
+  const auto endMetrics = alice.metricsFor(bA, 42);
+  BOOST_REQUIRE(endMetrics.has_value());
+  const uint64_t sentOver2s = endMetrics->bytesSent - startSent;
+
+  // Expected budget over 2s: burst (2 KB) + 2s * 10 KB/s = 22 KB, plus at most
+  // one in-progress packet crossing zero (+1,280 B). Previously this sent >1 MB!
+  BOOST_TEST(sentOver2s >= 18'000u,
+             "Sustained transfer under-utilized bucket: " << sentOver2s);
+  BOOST_TEST(sentOver2s <= 24'000u,
+             "Sustained transfer exceeded token bucket ceiling: " << sentOver2s);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -561,12 +561,14 @@ private:
     uint64_t ackDeadlineUs = 0;
     bool hasSentAnything = false;
 
-    // Per-channel static token bucket ceiling (frozen at handshake completion)
+    // Per-channel static token bucket ceiling (frozen at handshake completion).
+    // Signed scaled balance (bytes * 1e6): positive allows sending; a packet
+    // may drive it negative (debt) and the bucket stays blocked until refilled
+    // strictly above zero.
     bool bucketEnabled = false;
-    bool bucketExhausted = false;
     uint32_t bucketRateBps = 0;
     uint32_t bucketCapacity = 0;
-    uint64_t bucketTokensScaled = 0;
+    int64_t bucketTokensScaled = 0;
     uint64_t bucketLastRefillUs = 0;
 
     // Bookkeeping

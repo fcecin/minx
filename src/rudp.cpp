@@ -247,11 +247,10 @@ void Rudp::initChannelBucket(ChannelState& cs, uint32_t peerRate,
                          (effBurst == RudpConfig::PER_CHANNEL_UNLIMITED);
 
   cs.bucketEnabled = !unlimited;
-  cs.bucketExhausted = false;
   cs.bucketRateBps = effRate;
   cs.bucketCapacity = effBurst;
   cs.bucketTokensScaled =
-    unlimited ? 0 : static_cast<uint64_t>(effBurst) * TOKEN_SCALE;
+    unlimited ? 0 : static_cast<int64_t>(effBurst) * static_cast<int64_t>(TOKEN_SCALE);
   cs.bucketLastRefillUs = currentTimeUs_;
 
   LOGTRACE << "init bucket" << VAR(localRate) << VAR(peerRate) << VAR(effRate)
@@ -264,42 +263,34 @@ void Rudp::refillChannelBucket(ChannelState& cs) {
     return;
 
   const uint64_t now_us = currentTimeUs_;
-  const uint64_t cap_scaled =
-    static_cast<uint64_t>(cs.bucketCapacity) * TOKEN_SCALE;
+  const int64_t cap_scaled =
+    static_cast<int64_t>(cs.bucketCapacity) * static_cast<int64_t>(TOKEN_SCALE);
 
   if (now_us > cs.bucketLastRefillUs && cs.bucketRateBps > 0 &&
       cs.bucketTokensScaled < cap_scaled) {
     const uint64_t dt = now_us - cs.bucketLastRefillUs;
     const uint64_t rate = cs.bucketRateBps;
-    const uint64_t deficit = cap_scaled - cs.bucketTokensScaled;
+    const uint64_t deficit =
+      static_cast<uint64_t>(cap_scaled - cs.bucketTokensScaled);
     const uint64_t maxUsefulDt = (deficit + rate - 1) / rate;
     if (dt >= maxUsefulDt) {
       cs.bucketTokensScaled = cap_scaled;
     } else {
-      cs.bucketTokensScaled += rate * dt;
+      cs.bucketTokensScaled += static_cast<int64_t>(rate * dt);
       if (cs.bucketTokensScaled > cap_scaled) {
         cs.bucketTokensScaled = cap_scaled;
       }
     }
   }
   cs.bucketLastRefillUs = now_us;
-
-  if (cs.bucketTokensScaled >= TOKEN_SCALE) {
-    cs.bucketExhausted = false;
-  }
 }
 
 void Rudp::chargeChannelBucket(ChannelState& cs, size_t bytes) {
   if (!cs.bucketEnabled)
     return;
 
-  const uint64_t cost_scaled = static_cast<uint64_t>(bytes) * TOKEN_SCALE;
-  if (cost_scaled >= cs.bucketTokensScaled) {
-    cs.bucketTokensScaled = 0;
-    cs.bucketExhausted = true;
-  } else {
-    cs.bucketTokensScaled -= cost_scaled;
-  }
+  cs.bucketTokensScaled -=
+    static_cast<int64_t>(bytes) * static_cast<int64_t>(TOKEN_SCALE);
 }
 
 // ===========================================================================
@@ -895,11 +886,10 @@ uint64_t Rudp::channelNextDeadlineUs(const ChannelState& cs) const {
     break;
   case HandshakeState::ESTABLISHED: {
     uint64_t bucketReadyUs = 0;
-    if (cs.bucketEnabled && cs.bucketExhausted && cs.bucketRateBps > 0) {
-      // Wait until at least 1 byte of token refills.
-      const uint64_t need = (cs.bucketTokensScaled < TOKEN_SCALE)
-                              ? (TOKEN_SCALE - cs.bucketTokensScaled)
-                              : 0;
+    if (cs.bucketEnabled && cs.bucketTokensScaled <= 0 &&
+        cs.bucketRateBps > 0) {
+      // Wait until accumulated debt is repaid and balance becomes strictly > 0.
+      const uint64_t need = static_cast<uint64_t>(1 - cs.bucketTokensScaled);
       const uint64_t waitUs =
         (need + cs.bucketRateBps - 1) / cs.bucketRateBps;
       bucketReadyUs = cs.bucketLastRefillUs + waitUs;
@@ -1241,7 +1231,7 @@ void Rudp::onLossOrPtoTimer(const SockAddr& peer, uint32_t channel_id,
   if (deadline != NO_DEADLINE && currentTimeUs_ >= deadline) {
     // Respect operator token bucket if configured and still exhausted.
     refillChannelBucket(cs);
-    if (cs.bucketEnabled && cs.bucketExhausted) {
+    if (cs.bucketEnabled && cs.bucketTokensScaled <= 0) {
       return;
     }
     ++cs.ptoCount;
@@ -1596,7 +1586,7 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
       updateZwpTimer(*cs);
       if (cs->zwpDeadlineUs != 0 && now_us >= cs->zwpDeadlineUs) {
         refillChannelBucket(*cs);
-        if (!cs->bucketEnabled || !cs->bucketExhausted) {
+        if (!cs->bucketEnabled || cs->bucketTokensScaled > 0) {
           ++cs->zwpCount;
           cs->zwpDeadlineUs = 0;
           emitOnePacket(peerAddr, channel_id, *cs, /*ackOnly=*/false,
@@ -2879,7 +2869,7 @@ size_t Rudp::driveChannelSend(const SockAddr& peer, uint32_t channel_id,
 
     // 1) Optional operator token bucket ceiling.
     refillChannelBucket(cs);
-    if (cs.bucketEnabled && cs.bucketExhausted) {
+    if (cs.bucketEnabled && cs.bucketTokensScaled <= 0) {
       LOGTRACE << "bucket exhausted" << VAR(channel_id) << VAR(emitted);
       break;
     }
