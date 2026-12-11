@@ -4891,4 +4891,58 @@ BOOST_AUTO_TEST_CASE(TestRudpSackRangeClampAndDecoderUnderflow) {
   BOOST_CHECK_EQUAL(static_cast<uint8_t>(clampAck[46]), 1u);
 }
 
+// Regression: a MAX_MESSAGE_SIZE (1221-byte) unreliable datagram must not be
+// silently dropped when 3+ SACK ranges are present in rxAck.
+BOOST_AUTO_TEST_CASE(TestRudpMaxSizeUnreliableNotDroppedBySackRanges) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(100);
+  cfg.rngSeed = 0xAA60;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xAA61;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(40960), bA = makeAddr(40961);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 13) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 13));
+  BOOST_REQUIRE(bob.isEstablished(aA, 13));
+
+  // Create 4 disjoint SACK ranges on Bob (drop every even packet from 7 sent).
+  now = 50'000;
+  alice.tick(now);
+  for (int i = 0; i < 7; ++i) {
+    const std::string s = "r" + std::to_string(i);
+    BOOST_REQUIRE(alice.push(bA, 13, B(s.c_str()), true));
+    alice.flush();
+  }
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 7u);
+  // Deliver packets 0, 2, 4, 6 -> 4 SACK ranges (ackBlockSize = 9 + 3*4 = 21 > 15).
+  decltype(wire.queue) keep;
+  for (size_t i = 0; i < wire.queue.size(); i += 2) {
+    keep.push_back(std::move(wire.queue[i]));
+  }
+  wire.queue = std::move(keep);
+  wire.deliverN(4, now += 5'000);
+  wire.queue.clear(); // clear Bob's immediate ACKs
+
+  // Now Bob pushes a MAX_MESSAGE_SIZE (1221-byte) unreliable datagram and flushes.
+  Bytes maxUnrel(Rudp::MAX_MESSAGE_SIZE, 'U');
+  BOOST_REQUIRE(bob.push(aA, 13, maxUnrel, /*reliable=*/false));
+  bob.flush();
+  BOOST_REQUIRE(!wire.queue.empty());
+  wire.deliverAll(now += 5'000);
+
+  BOOST_REQUIRE_EQUAL(aliceL.received.size(), 1u);
+  BOOST_TEST(!aliceL.received[0].reliable);
+  BOOST_TEST(aliceL.received[0].data == maxUnrel);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

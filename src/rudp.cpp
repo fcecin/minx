@@ -2457,6 +2457,9 @@ bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
           RELIABLE_MESSAGE_OVERHEAD + cs.sendBuf.begin()->second.payload.size();
       }
     }
+    if (firstMsgNeed == 0 && !cs.pendingUnreliable.empty()) {
+      firstMsgNeed = cs.pendingUnreliable.size();
+    }
   }
 
   const size_t totalBodyBudget = MAX_PACKET_SIZE - CHANNEL_HEADER_SIZE - CRC_SIZE; // 1236
