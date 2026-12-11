@@ -23,6 +23,7 @@ struct BlogConfig {
   std::shared_mutex mutex;
   blog::severity_level global_level = blog::default_log_level;
   std::map<std::string, blog::severity_level> module_levels;
+  bool turned_off = false;
   std::atomic<uint64_t> generation{1};
   std::atomic<bool> dim_log{false};
 };
@@ -56,10 +57,13 @@ bool blog_global_filter(boost::log::attribute_value_set const& set) {
     return msg_level >= t_cache.cached_level;
   }
   std::shared_lock<std::shared_mutex> lock(cfg.mutex);
-  int target_level = cfg.global_level;
-  auto it = cfg.module_levels.find(current_module);
-  if (it != cfg.module_levels.end()) {
-    target_level = it->second;
+  int target_level = cfg.turned_off ? static_cast<int>(blog::none)
+                                    : static_cast<int>(cfg.global_level);
+  if (!cfg.turned_off) {
+    auto it = cfg.module_levels.find(current_module);
+    if (it != cfg.module_levels.end()) {
+      target_level = it->second;
+    }
   }
   t_cache.generation = current_gen;
   t_cache.module_name = current_module;
@@ -74,6 +78,10 @@ int fast_min_level = static_cast<int>(default_log_level);
 namespace {
 // Recompute fast_min_level from current config. Caller must hold cfg.mutex.
 void recompute_fast_min_level(const BlogConfig& cfg) {
+  if (cfg.turned_off) {
+    fast_min_level = static_cast<int>(blog::none);
+    return;
+  }
   int min_level = static_cast<int>(cfg.global_level);
   for (const auto& [mod, lvl] : cfg.module_levels) {
     int ml = static_cast<int>(lvl);
@@ -127,12 +135,20 @@ void disable() { disable(kDefaultModule); }
 
 void enable() { enable(kDefaultModule); }
 
-void turn_off() { fast_min_level = static_cast<int>(blog::none); }
+void turn_off() {
+  auto& cfg = get_config();
+  std::lock_guard<std::shared_mutex> lock(cfg.mutex);
+  cfg.turned_off = true;
+  recompute_fast_min_level(cfg);
+  cfg.generation.fetch_add(1, std::memory_order_release);
+}
 
 void turn_on() {
   auto& cfg = get_config();
-  std::shared_lock<std::shared_mutex> lock(cfg.mutex);
+  std::lock_guard<std::shared_mutex> lock(cfg.mutex);
+  cfg.turned_off = false;
   recompute_fast_min_level(cfg);
+  cfg.generation.fetch_add(1, std::memory_order_release);
 }
 
 void dim(bool d) {
@@ -266,8 +282,9 @@ void init() {
 
       size_t currentLen = channelLen + msgLen;
 
-      constexpr int kBlockWidth = 50;
-      int padding = (kBlockWidth > currentLen) ? (kBlockWidth - currentLen) : 0;
+      constexpr size_t kBlockWidth = 50;
+      size_t padding =
+        (kBlockWidth > currentLen) ? (kBlockWidth - currentLen) : 0;
       if (channelLen > 0) {
         strm << MODULE_C << channelStr << RESET << " ";
       }
@@ -289,7 +306,7 @@ void init() {
           strm << val.get();
         } else if (auto val =
                      boost::log::extract<const char*>(attr.first, rec)) {
-          strm << val.get();
+          strm << (val.get() ? val.get() : "");
         } else if (auto val = boost::log::extract<std::array<uint8_t, 32>>(
                      attr.first, rec)) {
           strm << val.get();
@@ -302,13 +319,20 @@ void init() {
         } else if (auto val =
                      boost::log::extract<std::vector<char>>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<uint64_t>(attr.first, rec)) {
+        } else if (auto val =
+                     boost::log::extract<unsigned long long>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<uint32_t>(attr.first, rec)) {
+        } else if (auto val =
+                     boost::log::extract<unsigned long>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<uint16_t>(attr.first, rec)) {
+        } else if (auto val =
+                     boost::log::extract<unsigned int>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<uint8_t>(attr.first, rec)) {
+        } else if (auto val =
+                     boost::log::extract<unsigned short>(attr.first, rec)) {
+          strm << val.get();
+        } else if (auto val =
+                     boost::log::extract<unsigned char>(attr.first, rec)) {
           strm << static_cast<unsigned int>(val.get());
         } else if (auto val =
                      boost::log::extract<boost::asio::ip::udp::endpoint>(
@@ -319,13 +343,16 @@ void init() {
           strm << val.get();
         } else if (auto val = boost::log::extract<bool>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<int64_t>(attr.first, rec)) {
+        } else if (auto val = boost::log::extract<long long>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<int32_t>(attr.first, rec)) {
+        } else if (auto val = boost::log::extract<long>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<int16_t>(attr.first, rec)) {
+        } else if (auto val = boost::log::extract<int>(attr.first, rec)) {
           strm << val.get();
-        } else if (auto val = boost::log::extract<int8_t>(attr.first, rec)) {
+        } else if (auto val = boost::log::extract<short>(attr.first, rec)) {
+          strm << val.get();
+        } else if (auto val =
+                     boost::log::extract<signed char>(attr.first, rec)) {
           strm << static_cast<int>(val.get());
         } else {
           strm << "[?]";

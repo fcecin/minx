@@ -34,6 +34,7 @@
  */
 
 #include <cstdint>
+#include <format>
 #include <iterator>
 #include <ostream>
 #include <sstream>
@@ -126,8 +127,8 @@ extern int fast_min_level;
 inline logger_type& get_logger() { return my_logger::get(); }
 
 inline std::string to_str(const std::string& s) { return s; }
-inline std::string to_str(const char* s) { return s; }
-inline std::string to_str(char* s) { return s; }
+inline std::string to_str(const char* s) { return s ? s : ""; }
+inline std::string to_str(char* s) { return s ? s : ""; }
 template <typename T> std::string to_str(const T& value) {
   std::ostringstream oss;
   oss << value;

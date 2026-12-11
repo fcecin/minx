@@ -1,4 +1,5 @@
 #include <boost/test/unit_test.hpp>
+#include <minx/blog.h>
 #include <minx/types.h>
 
 #include <iomanip>
@@ -111,6 +112,22 @@ BOOST_AUTO_TEST_CASE(TestSecureHashHasherUsesTrailingBytes) {
   BOOST_TEST(ha != hb);
   BOOST_TEST((ha & 0xFFu) == 0x11u);
   BOOST_TEST((hb & 0xFFu) == 0x22u);
+}
+
+BOOST_AUTO_TEST_CASE(TestBlogTurnOffPersistsAcrossSetLevel) {
+  blog::turn_off();
+  BOOST_TEST(blog::fast_min_level == static_cast<int>(blog::none));
+
+  blog::set_level(blog::trace);
+  BOOST_TEST(blog::fast_min_level == static_cast<int>(blog::none));
+
+  blog::turn_on();
+  BOOST_TEST(blog::fast_min_level == static_cast<int>(blog::trace));
+
+  // Restore default test log level.
+  blog::set_level(blog::default_log_level);
+  const char* nullStr = nullptr;
+  BOOST_TEST(blog::to_str(nullStr).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
