@@ -479,18 +479,20 @@ BOOST_AUTO_TEST_SUITE(RudpSuite)
 BOOST_AUTO_TEST_CASE(TestRudpIdentityConstants) {
   using SE = MinxStdExtensions;
   // Both sub-proto routing keys mask to the same family id.
-  static_assert(SE::idOf(Rudp::KEY_V0_HANDSHAKE) == Rudp::EXTENSION_ID);
-  static_assert(SE::idOf(Rudp::KEY_V0_CHANNEL) == Rudp::EXTENSION_ID);
+  static_assert(SE::idOf(Rudp::KEY_V1_HANDSHAKE) == Rudp::EXTENSION_ID);
+  static_assert(SE::idOf(Rudp::KEY_V1_CHANNEL) == Rudp::EXTENSION_ID);
   // The high byte of the meta is the version.
-  static_assert((SE::metaOf(Rudp::KEY_V0_HANDSHAKE) >> 8) == Rudp::VERSION_V0);
-  static_assert((SE::metaOf(Rudp::KEY_V0_CHANNEL) >> 8) == Rudp::VERSION_V0);
+  static_assert((SE::metaOf(Rudp::KEY_V1_HANDSHAKE) >> 8) == Rudp::VERSION_V1);
+  static_assert((SE::metaOf(Rudp::KEY_V1_CHANNEL) >> 8) == Rudp::VERSION_V1);
   // The low byte of the meta is the sub-proto selector.
-  static_assert((SE::metaOf(Rudp::KEY_V0_HANDSHAKE) & 0xFF) ==
+  static_assert((SE::metaOf(Rudp::KEY_V1_HANDSHAKE) & 0xFF) ==
                 Rudp::SUBPROTO_HANDSHAKE);
-  static_assert((SE::metaOf(Rudp::KEY_V0_CHANNEL) & 0xFF) ==
+  static_assert((SE::metaOf(Rudp::KEY_V1_CHANNEL) & 0xFF) ==
                 Rudp::SUBPROTO_CHANNEL);
-  // KEY_V0 is an alias for KEY_V0_CHANNEL.
-  static_assert(Rudp::KEY_V0 == Rudp::KEY_V0_CHANNEL);
+  // KEY_V1 is an alias for KEY_V1_CHANNEL; legacy KEY_V0 maps to the same family.
+  static_assert(Rudp::KEY_V1 == Rudp::KEY_V1_CHANNEL);
+  static_assert(SE::idOf(Rudp::KEY_V0) == Rudp::EXTENSION_ID);
+  static_assert(Rudp::VERSION == Rudp::VERSION_V1);
   // Family id is the user-chosen sigil.
   static_assert(Rudp::EXTENSION_ID == 0xFAB1CEC14742ULL);
 
@@ -1189,14 +1191,14 @@ BOOST_AUTO_TEST_CASE(TestRudpHsCloseWrongTokenIsDropped) {
   fbuf.put<uint8_t>(static_cast<uint8_t>(Rudp::HS_CLOSE));
   fbuf.put<uint64_t>(wrong_token);
   fake.resize(fbuf.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, fake);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, fake);
 
   size_t bobDestroyed = 0;
   bobL.closedHook = [&](const SockAddr& p, uint32_t c, Rudp::CloseReason) {
     if (p == aA && c == 11) ++bobDestroyed;
   };
 
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, fake, now);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, fake, now);
 
   // The forged close was dropped; bob is still established.
   BOOST_TEST(bob.isEstablished(aA, 11));
@@ -1232,10 +1234,10 @@ BOOST_AUTO_TEST_CASE(TestRudpHsCloseForUnknownChannelDropped) {
   fbuf.put<uint8_t>(static_cast<uint8_t>(Rudp::HS_CLOSE));
   fbuf.put<uint64_t>(0x1234567890ABCDEFULL);
   fake.resize(fbuf.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, fake);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, fake);
 
   BOOST_REQUIRE_EQUAL(bob.peerCount(), 0u);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, fake, 1000);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, fake, 1000);
 
   // No channel was created.
   BOOST_TEST(bob.peerCount() == 0u);
@@ -1729,10 +1731,12 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartFiresFullTriad) {
   fb.put<uint64_t>(0xF00DF00DF00DF00DULL); // fresh nonce (different)
   fb.put<uint32_t>(0xFFFFFFFFu);           // advertised rate (unlimited)
   fb.put<uint32_t>(0xFFFFFFFFu);           // advertised burst (unlimited)
+  fb.put<uint32_t>(2 * 1024 * 1024);       // initial_max_data
+  fb.put<uint16_t>(1024);                  // initial_rwnd_msgs
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
 
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, now);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
 
   // Expected order: destroyed (old session) → accept (new) → opened (new).
   BOOST_REQUIRE_EQUAL(events.size(), 3u);
@@ -1786,15 +1790,18 @@ static uint32_t extractPayloadIndex(const minx::Bytes& b) {
 // through minx::Buffer.
 static minx::Bytes forgeChannelBody(
   uint32_t channel_id, uint64_t session_token, uint32_t solid_ack,
-  uint32_t porosity,
+  uint32_t pkt_num,
   const std::vector<std::pair<uint32_t, minx::Bytes>>& reliable_msgs) {
   minx::Bytes out;
   out.resize(out.max_size());
   minx::Buffer buf(out);
   buf.put<uint32_t>(channel_id);
   buf.put<uint64_t>(session_token);
+  buf.put<uint32_t>(pkt_num);
+  buf.put<uint8_t>(reliable_msgs.empty() ? 0 : Rudp::FLAG_ACK_ELICITING);
+  buf.put<uint64_t>(2 * 1024 * 1024); // peer_max_data
+  buf.put<uint16_t>(1024);            // peer_rwnd_msgs
   buf.put<uint32_t>(solid_ack);
-  buf.put<uint32_t>(porosity);
   buf.put<uint8_t>(static_cast<uint8_t>(reliable_msgs.size()));
   for (auto& [id, body] : reliable_msgs) {
     buf.put<uint32_t>(id);
@@ -1802,7 +1809,7 @@ static minx::Bytes forgeChannelBody(
     buf.put(std::span<const char>{body.data(), body.size()});
   }
   out.resize(buf.getSize());
-  appendCrcTrailer(minx::Rudp::KEY_V0_CHANNEL, out);
+  appendCrcTrailer(minx::Rudp::KEY_V1_CHANNEL, out);
   return out;
 }
 
@@ -1978,8 +1985,8 @@ BOOST_AUTO_TEST_CASE(TestRudpStressWideGapReorderBuffer) {
     highMsgs.emplace_back(id, makeIndexedPayload(id));
   }
   auto highPacket = forgeChannelBody(channel, token, /*solid_ack=*/0,
-                                     /*porosity=*/0, highMsgs);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, highPacket, now);
+                                     /*pkt_num=*/100, highMsgs);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, highPacket, now);
 
   // Nothing should have been delivered: bob's solidAck is still 1, and
   // msg 2 is the next one needed. All 51 forged msgs are sitting in
@@ -1996,8 +2003,8 @@ BOOST_AUTO_TEST_CASE(TestRudpStressWideGapReorderBuffer) {
     lowMsgs.emplace_back(id, makeIndexedPayload(id));
   }
   auto lowPacket = forgeChannelBody(channel, token, /*solid_ack=*/0,
-                                    /*porosity=*/0, lowMsgs);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, lowPacket, now);
+                                    /*pkt_num=*/101, lowMsgs);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, lowPacket, now);
 
   // Verify all 99 messages (2..100) were delivered in strict order.
   BOOST_REQUIRE_EQUAL(bobL.received.size(), 99u);
@@ -2082,8 +2089,8 @@ BOOST_AUTO_TEST_CASE(TestRudpStressReorderBufferMessageCap) {
     msgs.emplace_back(id, makeIndexedPayload(id));
   }
   auto packet = forgeChannelBody(channel, token, /*solid_ack=*/0,
-                                 /*porosity=*/0, msgs);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, packet, now);
+                                 /*pkt_num=*/100, msgs);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, packet, now);
 
   // The cap tripped during the inbound packet processing, marking the
   // channel CLOSED. With the reactive pulse model, onPacket runs the
@@ -2151,8 +2158,8 @@ BOOST_AUTO_TEST_CASE(TestRudpDestroyedFiresOnReorderCapBreach) {
     msgs.emplace_back(id, makeIndexedPayload(id));
   }
   auto packet = forgeChannelBody(channel, token, /*solid_ack=*/0,
-                                 /*porosity=*/0, msgs);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, packet, now);
+                                 /*pkt_num=*/100, msgs);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, packet, now);
 
   // Breach path: handleChannelPacket set state=CLOSED, returned, the
   // inline-pulse machinery inside onPacket ran doPulseWork which
@@ -2226,8 +2233,8 @@ BOOST_AUTO_TEST_CASE(TestRudpStressReorderBufferByteCap) {
     msgs.emplace_back(id, body);
   }
   auto packet = forgeChannelBody(channel, token, /*solid_ack=*/0,
-                                 /*porosity=*/0, msgs);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, packet, now);
+                                 /*pkt_num=*/100, msgs);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, packet, now);
 
   // Channel killed by the byte cap branch.
   BOOST_TEST(!bob.isEstablished(aA, channel));
@@ -2492,26 +2499,25 @@ BOOST_AUTO_TEST_CASE(TestRudpBucketBothUnlimitedPacingDisabled) {
   wire.deliverAll(now);
   BOOST_REQUIRE(alice.isEstablished(bA, 1));
 
-  // Push way more than any finite burst would allow, at time=now+1us
-  // so a finite rate couldn't have refilled.
+  // Push 50 full-size messages and drive normal ACK-clocked delivery at 1 us
+  // steps so a finite rate-limited bucket couldn't refill, while congestion
+  // control opens freely on ACKs.
+  const uint64_t sentBefore = alice.metricsFor(bA, 1)->bytesSent;
   Bytes big = Bn('X', Rudp::MAX_MESSAGE_SIZE);
   for (int i = 0; i < 50; ++i) {
     aliceL.push(alice, bA,1, big, true);
   }
   wire.clearQueue();
-  size_t emitted = 0;
   for (int i = 0; i < 80; ++i) {
     alice.tick(now);
-    while (!wire.queue.empty()) {
-      emitted += wire.queue.front().bytes.size();
-      wire.queue.pop_front();
-    }
+    wire.deliverAll(now);
     now += 1;
   }
-  // With pacing disabled, bob receives everything. Worst case with a
-  // finite bucket would have been ~(burst + MTU). We've pushed ~50
-  // MTUs, so exceeding any small-burst ceiling proves pacing is off.
+  const uint64_t emitted = alice.metricsFor(bA, 1)->bytesSent - sentBefore;
+  // With the static token bucket disabled, all 50 messages flow smoothly
+  // without latching (a small finite bucket would have halted after ~burst).
   BOOST_TEST(emitted > static_cast<size_t>(20 * Rudp::MAX_MESSAGE_SIZE));
+  BOOST_TEST(bobL.received.size() >= 50u);
 }
 
 // ===========================================================================
@@ -2768,14 +2774,14 @@ BOOST_AUTO_TEST_CASE(TestRudpStaleHsCloseAfterPeerRestartIsDropped) {
   sbuf.put<uint8_t>(static_cast<uint8_t>(Rudp::HS_CLOSE));
   sbuf.put<uint64_t>(oldToken);
   stale.resize(sbuf.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, stale);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, stale);
 
   size_t aliceDestroyed = 0;
   aliceL.closedHook = [&](const SockAddr& p, uint32_t c, Rudp::CloseReason) {
     if (p == bA && c == 3) ++aliceDestroyed;
   };
 
-  alice.onPacket(bA, Rudp::KEY_V0_HANDSHAKE, stale, now);
+  alice.onPacket(bA, Rudp::KEY_V1_HANDSHAKE, stale, now);
 
   // Stale HS_CLOSE bounced on token mismatch. New channel still live.
   BOOST_TEST(alice.isEstablished(bA, 3));
@@ -3171,9 +3177,11 @@ BOOST_AUTO_TEST_CASE(TestRudpLifecycleHookPeerRestart) {
   fb.put<uint64_t>(0xDEADBEEFDEADBEEFULL);
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(0xFFFFFFFFu);
+  fb.put<uint32_t>(2 * 1024 * 1024);
+  fb.put<uint16_t>(1024);
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, now);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
 
   // Old session: closed with PEER_RESTART. New session: opened.
   BOOST_REQUIRE_EQUAL(bobL.closedCount(), 1u);
@@ -3220,9 +3228,11 @@ BOOST_AUTO_TEST_CASE(TestRudpPeerRestartCountsTheOpenOnce) {
   fb.put<uint64_t>(0xDEADBEEFDEADBEEFULL);
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(0xFFFFFFFFu);
+  fb.put<uint32_t>(2 * 1024 * 1024);
+  fb.put<uint16_t>(1024);
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, now);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
 
   BOOST_REQUIRE_EQUAL(finals.size(), 1u);
   BOOST_TEST(finals[0].bytesReceived == before);
@@ -3278,11 +3288,12 @@ BOOST_AUTO_TEST_CASE(TestRudpOpenOnAClosedChannelCountsOnce) {
   BOOST_REQUIRE(alice.push(bA, 21, B("bye"), true));
   alice.flush();
   wire.deliverAll(mid);
-  // Bob's handler closed the channel inside the delivery: it is CLOSED, not
-  // reaped, so no final report yet.
-  BOOST_REQUIRE(finals.empty());
-  BOOST_REQUIRE_EQUAL(bob.channelCount(aA), 1u);
-  const uint64_t before = bob.metricsFor(aA, 21)->bytesReceived;
+  // Bob's handler closed the channel inside the delivery; in v1, onPacket
+  // reaps CLOSED channels as soon as dispatch unwinds (no zombie window).
+  BOOST_REQUIRE_EQUAL(finals.size(), 1u);
+  BOOST_REQUIRE_EQUAL(bob.channelCount(aA), 0u);
+  const uint64_t before = finals[0].bytesReceived;
+  BOOST_REQUIRE(before > 0u);
 
   minx::Bytes body;
   body.resize(body.max_size());
@@ -3292,9 +3303,11 @@ BOOST_AUTO_TEST_CASE(TestRudpOpenOnAClosedChannelCountsOnce) {
   fb.put<uint64_t>(0xFEEDFACEFEEDFACEULL);
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(0xFFFFFFFFu);
+  fb.put<uint32_t>(2 * 1024 * 1024);
+  fb.put<uint16_t>(1024);
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, mid);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, mid);
 
   BOOST_REQUIRE_EQUAL(finals.size(), 1u);
   BOOST_TEST(finals[0].bytesReceived == before);
@@ -3344,22 +3357,20 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsResetOnPeerRestart) {
   fb.put<uint64_t>(0xCAFEBABECAFEBABEULL);
   fb.put<uint32_t>(0xFFFFFFFFu);
   fb.put<uint32_t>(0xFFFFFFFFu);
+  fb.put<uint32_t>(2 * 1024 * 1024);
+  fb.put<uint16_t>(1024);
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, now);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
 
   auto m2 = bob.metricsFor(aA, 21);
   BOOST_REQUIRE(m2.has_value());
   // New session: openedAtUs reflects the restart time, not the original.
   BOOST_TEST(m2->openedAtUs == 9000u);
-  // bytesReceived starts fresh at the bytes for this single OPEN
-  // packet. We compute the expected wire size symbolically rather
-  // than hard-coding so wire-format tweaks don't silently break the
-  // test: HS_OPEN body = channel_id u32 + kind u8 + nonce u64 +
-  // advertised_rate u32 + advertised_burst u32 = 21 bytes; plus the
-  // 8-byte stdext routing key consumed by the dispatcher and the
-  // 4-byte CRC32C trailer.
-  static constexpr size_t HS_OPEN_BODY_SIZE = 4 + 1 + 8 + 4 + 4;
+  // HS_OPEN body (v1) = channel_id u32 + kind u8 + nonce u64 +
+  // advertised_rate u32 + advertised_burst u32 + init_max_data u32 +
+  // init_rwnd_msgs u16 = 27 bytes; plus 8-byte key and 4-byte CRC32C.
+  static constexpr size_t HS_OPEN_BODY_SIZE = 4 + 1 + 8 + 4 + 4 + 4 + 2;
   static constexpr size_t HS_OPEN_WIRE_SIZE =
     HS_OPEN_BODY_SIZE + MinxStdExtensions::KEY_SIZE + Rudp::CRC_SIZE;
   BOOST_TEST(m2->bytesReceived == HS_OPEN_WIRE_SIZE);
@@ -3413,13 +3424,16 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsCorruptPacketStillBilled) {
   minx::Buffer fb(body);
   fb.put<uint32_t>(23);                  // channel_id (valid)
   fb.put<uint64_t>(0xDEADDEADDEADDEADULL); // session_token (wrong)
+  fb.put<uint32_t>(1);                   // pkt_num
+  fb.put<uint8_t>(0);                    // flags
+  fb.put<uint64_t>(2 * 1024 * 1024);     // max_data
+  fb.put<uint16_t>(1024);                // rwnd_msgs
   fb.put<uint32_t>(0);                   // solid_ack
-  fb.put<uint32_t>(0);                   // porosity
   fb.put<uint8_t>(0);                    // reliable_count
   fb.put<uint32_t>(0xBADBAD00u);         // bogus "CRC" trailer
   body.resize(fb.getSize());
 
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, now);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, now);
 
   auto m1 = bob.metricsFor(aA, 23);
   BOOST_REQUIRE(m1.has_value());
@@ -3460,18 +3474,8 @@ BOOST_AUTO_TEST_CASE(TestRudpMetricsWrongTokenStillBilled) {
   const uint64_t baselineRcv = m0->bytesReceived;
 
   // Forge a CHANNEL packet with valid CRC but wrong session_token.
-  minx::Bytes body;
-  body.resize(body.max_size());
-  minx::Buffer fb(body);
-  fb.put<uint32_t>(25);
-  fb.put<uint64_t>(0x1234567812345678ULL); // wrong session_token
-  fb.put<uint32_t>(0);
-  fb.put<uint32_t>(0);
-  fb.put<uint8_t>(0);
-  body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_CHANNEL, body);
-
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, now);
+  minx::Bytes body = forgeChannelBody(25, 0x1234567812345678ULL, 0, 1, {});
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, now);
 
   auto m1 = bob.metricsFor(aA, 25);
   BOOST_REQUIRE(m1.has_value());
@@ -3513,17 +3517,8 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalForgedSessionTokenChannel) {
 
   // Forge a CHANNEL packet with valid CRC but wrong session_token —
   // looks like off-path injection on a known channel.
-  minx::Bytes body;
-  body.resize(body.max_size());
-  minx::Buffer fb(body);
-  fb.put<uint32_t>(31);
-  fb.put<uint64_t>(0x1111111111111111ULL); // wrong session_token
-  fb.put<uint32_t>(0);
-  fb.put<uint32_t>(0);
-  fb.put<uint8_t>(0);
-  body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_CHANNEL, body);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, now);
+  minx::Bytes body = forgeChannelBody(31, 0x1111111111111111ULL, 0, 1, {});
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, now);
 
   BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
   BOOST_TEST(bobL.abuses[0].peer == aA);
@@ -3562,8 +3557,8 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalForgedHsClose) {
   fb.put<uint8_t>(Rudp::HS_CLOSE);             // kind
   fb.put<uint64_t>(0x2222222222222222ULL);     // wrong session_token
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, now);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, now);
 
   // Channel must still be alive — forged close was rejected.
   BOOST_TEST(bob.isEstablished(aA, 33));
@@ -3605,21 +3600,10 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalReorderCapBreach) {
   // reorder map. msg_id 1 is needed first to release them; we send
   // ids 100..104 instead. After 5 such packets we exceed cap=4.
   for (uint32_t mid = 100; mid <= 105; ++mid) {
-    minx::Bytes body;
-    body.resize(body.max_size());
-    minx::Buffer fb(body);
-    fb.put<uint32_t>(35);                    // channel_id
-    fb.put<uint64_t>(aliceToBobToken);       // valid token
-    fb.put<uint32_t>(0);                     // solid_ack
-    fb.put<uint32_t>(0);                     // porosity
-    fb.put<uint8_t>(1);                      // reliable_count
-    fb.put<uint32_t>(mid);                   // msg_id
-    fb.put<uint16_t>(2);                     // len
-    fb.put<uint8_t>('x');
-    fb.put<uint8_t>('y');
-    body.resize(fb.getSize());
-    appendCrcTrailer(Rudp::KEY_V0_CHANNEL, body);
-    bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, now);
+    minx::Bytes body = forgeChannelBody(
+      35, aliceToBobToken, /*solid_ack=*/0, /*pkt_num=*/mid,
+      {{mid, B("xy")}});
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, now);
     if (!bobL.abuses.empty()) break;
   }
 
@@ -3664,7 +3648,7 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalCrcFailure) {
   fb.put<uint32_t>(0xBADBAD00u);         // bogus "CRC" trailer
   body.resize(fb.getSize());
 
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, /*now_us=*/1000);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, /*now_us=*/1000);
 
   BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
   BOOST_TEST(bobL.abuses[0].peer == aA);
@@ -3692,8 +3676,8 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalStrayHsClose) {
   fb.put<uint8_t>(Rudp::HS_CLOSE);
   fb.put<uint64_t>(0xDEAD);
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_HANDSHAKE, body);
-  bob.onPacket(aA, Rudp::KEY_V0_HANDSHAKE, body, /*now_us=*/1000);
+  appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+  bob.onPacket(aA, Rudp::KEY_V1_HANDSHAKE, body, /*now_us=*/1000);
 
   BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
@@ -3712,17 +3696,8 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalStrayChannelPacket) {
   // bobL.abuses is automatically populated by TestListener.
 
   // CHANNEL packet for a channel that doesn't exist on bob's side.
-  minx::Bytes body;
-  body.resize(body.max_size());
-  minx::Buffer fb(body);
-  fb.put<uint32_t>(88);                  // unknown channel_id
-  fb.put<uint64_t>(0);
-  fb.put<uint32_t>(0);
-  fb.put<uint32_t>(0);
-  fb.put<uint8_t>(0);
-  body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_CHANNEL, body);
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, /*now_us=*/1000);
+  minx::Bytes body = forgeChannelBody(88, 0, 0, 1, {});
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, /*now_us=*/1000);
 
   BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
@@ -3749,9 +3724,9 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalTruncatedPacket) {
   minx::Buffer fb(body);
   fb.put<uint32_t>(0xABCD0123u); // 4 bytes of "channel_id"-ish padding
   body.resize(fb.getSize());
-  appendCrcTrailer(Rudp::KEY_V0_CHANNEL, body);
+  appendCrcTrailer(Rudp::KEY_V1_CHANNEL, body);
 
-  bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, /*now_us=*/1000);
+  bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, /*now_us=*/1000);
 
   BOOST_REQUIRE_EQUAL(bobL.abuses.size(), 1u);
   BOOST_TEST(static_cast<int>(bobL.abuses[0].signal) ==
@@ -3783,7 +3758,7 @@ BOOST_AUTO_TEST_CASE(TestRudpAbuseSignalCrcFailureSustained) {
     fb.put<uint8_t>(0);
     fb.put<uint32_t>(0xDEADBEEFu); // wrong CRC every time
     body.resize(fb.getSize());
-    bob.onPacket(aA, Rudp::KEY_V0_CHANNEL, body, /*now_us=*/1000);
+    bob.onPacket(aA, Rudp::KEY_V1_CHANNEL, body, /*now_us=*/1000);
   }
 
   size_t crcFails = 0;
@@ -4181,17 +4156,14 @@ BOOST_AUTO_TEST_CASE(TestRudpOpenOnClosedChannelStartsFreshSession) {
   aliceL.push(alice, bA, 7, B("first"), true);
   alice.tick(now);
   wire.deliverAll(now);
-  BOOST_REQUIRE(alice.isEstablished(bA, 7));
-
-  now = 100'000;
-  bob.tick(now);
-  alice.tick(now);
-  wire.deliverAll(now);
+  // In v1, handshake + "first" delivery + bob's ClosingHandler::closeChannel
+  // complete immediately without waiting for baseTickInterval.
   BOOST_REQUIRE(firstBob);
   BOOST_REQUIRE_EQUAL(firstBob->reliableMessages.size(), 1u);
   BOOST_REQUIRE(alice.channelCount(bA) == 0u);
-  BOOST_REQUIRE(bob.channelCount(aA) == 1u);
+  BOOST_REQUIRE(bob.channelCount(aA) == 0u);
 
+  now = 100'000;
   aliceL.registerChannel(alice, bA, 7);
   BOOST_REQUIRE(alice.push(bA, 7, B("second"), true));
   alice.flush();

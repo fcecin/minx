@@ -15,7 +15,7 @@ Common invocations:
 - `./build.sh debug --asan --test` — AddressSanitizer build + tests
 - `./build.sh debug --clean` / `./build.sh rm` — soft clean / wipe `build/`
 
-The test binary is produced at `build/<target>/tests/minxtests` and is a standard Boost.Test executable. Run it directly with Boost.Test flags (`--run_test=<suite>`, `--log_level=test_suite`, `--color_output=yes`) for finer control than `--test` gives. Current suites: `RudpSuite`, `RudpStreamSuite`, `TcpServerSuite`, `MinxProxySuite`, `MinxMockValidationSuite`, `MinxPoWCacheSuite`, `SpamFilterSuite`, `UtilsSuite`.
+The test binary is produced at `build/<target>/tests/minxtests` and is a standard Boost.Test executable. Run it directly with Boost.Test flags (`--run_test=<suite>`, `--log_level=test_suite`, `--color_output=yes`) for finer control than `--test` gives. Current suites: `RudpSuite`, `RudpStreamSuite`, `RudpV1TransportSuite`, `TcpServerSuite`, `MinxProxySuite`, `MinxMockValidationSuite`, `MinxPoWCacheSuite`, `SpamFilterSuite`, `UtilsSuite`.
 
 Examples live under `examples/` (hello, verify, startstop, proxy) and get built automatically when `MINX_BUILD_EXAMPLES=ON` (the default). Binaries land in `build/<target>/examples/<name>/`.
 
@@ -56,7 +56,7 @@ PoW verification is key-scoped: each `Hash` server key gets one `PoWEngine` (cac
 ### 2. Extension / transport layers (on top of Minx)
 
 - **`MinxStdExtensions` (stdext.h)** — routes MINX EXTENSION (0xFF) packets by 8-byte key: upper 2 bytes = caller-defined "meta", lower 6 bytes = family ID. Build-once, move-into `Minx::setExtensionHandler(std::move(ext).build())`.
-- **`Rudp` (rudp/rudp.h)** — reliable+unreliable transport riding on MinxStdExtensions (family `0xFAB1CEC14742`). **Passive state machine**: no threads, no timers. Application drives time via `tick(now_us)` and feeds inbound wire bytes via `onPacket(...)`. Emits via a `SendFn` callback that the glue code normally forwards to `Minx::sendExtension`. Per-channel token bucket; handshake nonce-exchange derives a session token; 32-bit SACK porosity over a contiguous ack.
+- **`Rudp` (rudp/rudp.h)** — reliable+unreliable transport (wire v1) riding on MinxStdExtensions (family `0xFAB1CEC14742`). **Passive state machine**: no threads, no timers. Application drives time via `tick(now_us)` and feeds inbound wire bytes via `onPacket(...)`. Emits via `Listener::onSend` (normally forwarding to `Minx::sendExtension`). Handshake nonce-exchange derives a session token; RFC 9002 monotonic packet numbers + multi-range SACK + RTT/PTO loss detection; TCP CUBIC (RFC 9438) + HyStart++ (RFC 9406) + PRR (RFC 6937) + microsecond EDT pacing; monotonic cumulative flow control (`rwnd`); optional per-channel static token-bucket ceiling.
 - **`RudpStream` (rudp/rudp_stream.h)** — Asio AsyncStream adapter so Boost.Beast (HTTP/WebSocket) or any Asio-generic byte-stream can run over one RUDP channel. Not thread-safe; single io_context only.
 - **RUDP caveat**: the RUDP code and its docstrings are partly machine-generated and marked experimental. When touching it, prefer behavior confirmed by `tests/test_rudp.cpp` over docstring assertions.
 

@@ -13,9 +13,6 @@ RudpStream::RudpStream(executor_type ex) : ex_(std::move(ex)) {
 
 RudpStream::~RudpStream() {
   LOGTRACE << "~RudpStream";
-  // Best-effort: detach (NOT close — at destruction time we don't
-  // want to inadvertently send an HS_CLOSE if something unexpected
-  // is happening). Idempotent if already closed.
   detach();
 }
 
@@ -24,22 +21,18 @@ RudpStream::~RudpStream() {
 // ---------------------------------------------------------------------------
 
 void RudpStream::onOpened() {
-  // The handler is now wired into Rudp; rudp() / peer() / channelId()
-  // are valid. A write that started before this point (for example in
-  // Listener::onAccept, by a server that speaks first) had no channel to
-  // push into. Push it now: Rudp queues it until the handshake ends, and
-  // fires onWritable for the rest if its queue is full.
   LOGTRACE << "onOpened" << VAR(channelId());
-  if (closed_) return;
+  if (closed_)
+    return;
+  // Inform Rudp of any custom receive-buffer cap before HS_OPEN / HS_ACCEPT
+  // is serialized on the wire.
+  syncReceiveWindow();
   drainPendingWrite();
-  // A shutdown() that came before this, with no bytes, closes now.
   closeAfterDrain();
 }
 
 void RudpStream::onEstablished() {
   established_ = true;
-  // A shutdown() that came before this waited, so that Rudp drains the
-  // queued bytes before its HS_CLOSE.
   closeAfterDrain();
 }
 
@@ -51,22 +44,21 @@ void RudpStream::onReliableMessage(const Bytes& msg) {
   if (msg.empty())
     return;
 
-  for (auto b : msg) {
-    inboundBuf_.push_back(static_cast<uint8_t>(b));
-  }
+  inboundChunks_.push_back(msg);
+  inboundBytes_ += msg.size();
   LOGTRACE << "onReliableMessage appended" << VAR(msg.size())
-           << VAR(inboundBuf_.size());
+           << VAR(inboundBytes_);
 
   if (pendingReader_) {
     auto reader = std::move(pendingReader_);
     pendingReader_ = nullptr;
     reader(boost::system::error_code{});
   }
+  // Report remaining unread occupancy after any pending reader drained.
+  syncReceiveWindow();
 }
 
 void RudpStream::onUnreliableMessage(const Bytes& msg) {
-  // Unreliable bytes never enter the byte stream's read path.
-  // Application decides policy via the optional UnreliableSink.
   if (closed_)
     return;
   if (unreliableSink_) {
@@ -115,45 +107,44 @@ void RudpStream::setUnreliableSink(UnreliableSink sink) {
   unreliableSink_ = std::move(sink);
 }
 
-void RudpStream::close() {
-  doClose(/*tearDownChannel=*/true);
+void RudpStream::setMaxReceiveBufferBytes(std::size_t maxBytes) {
+  maxRecvBufferBytes_ = maxBytes;
+  if (!closed_) {
+    syncReceiveWindow();
+  }
 }
 
+void RudpStream::close() { doClose(/*tearDownChannel=*/true); }
+
 void RudpStream::shutdown(std::chrono::microseconds timeout) {
-  if (closed_ || shutdownPending_) return;
+  if (closed_ || shutdownPending_)
+    return;
   shutdownPending_ = true;
   shutdownTimeout_ = timeout;
   LOGTRACE << "shutdown" << VAR(channelId()) << VAR(timeout.count());
-  // If no write is in flight, schedule the deferred close right now.
-  // Otherwise drainPendingWrite's post-completion tail will schedule
-  // it once the in-flight bytes have all been pushed into sendBuf.
   closeAfterDrain();
 }
 
 void RudpStream::closeAfterDrain() {
   if (!shutdownPending_ || closed_ || pendingWriteHandler_ || !rudp())
-    return;   // a later drain calls this again
+    return;
   if (!established_ && pushedBytes_)
-    return;   // onEstablished() calls this again, so the bytes drain first
+    return;
   rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION,
                        shutdownTimeout_);
 }
 
-void RudpStream::detach() {
-  doClose(/*tearDownChannel=*/false);
-}
+void RudpStream::detach() { doClose(/*tearDownChannel=*/false); }
 
 void RudpStream::setPersistent(bool persistent) {
-  if (rudp()) rudp()->setChannelPersistent(peer(), channelId(), persistent);
+  if (rudp())
+    rudp()->setChannelPersistent(peer(), channelId(), persistent);
 }
 
 void RudpStream::doClose(bool tearDownChannel) {
   if (closed_)
     return;
   closed_ = true;
-  // closeReason_ stays nullopt: app-driven teardown has no "reason"
-  // beyond the call itself. (Compare onClosed() which populates from
-  // the channel's actual end cause.)
   LOGTRACE << "doClose" << VAR(channelId()) << VAR(tearDownChannel);
 
   if (pendingReader_) {
@@ -179,17 +170,14 @@ void RudpStream::doClose(bool tearDownChannel) {
 }
 
 // ---------------------------------------------------------------------------
-// Byte-pump helpers
+// Flow-control feedback & byte-pump helpers
 // ---------------------------------------------------------------------------
 
-std::size_t RudpStream::drainBytes(uint8_t* dst, std::size_t maxBytes) {
-  const std::size_t take =
-    std::min(maxBytes, static_cast<std::size_t>(inboundBuf_.size()));
-  for (std::size_t i = 0; i < take; ++i) {
-    dst[i] = inboundBuf_.front();
-    inboundBuf_.pop_front();
+void RudpStream::syncReceiveWindow() {
+  if (!closed_ && rudp()) {
+    rudp()->updateReceiveBuffer(peer(), channelId(), inboundBytes_,
+                                maxRecvBufferBytes_);
   }
-  return take;
 }
 
 void RudpStream::drainPendingWrite() {
@@ -226,10 +214,6 @@ void RudpStream::drainPendingWrite() {
     h(boost::system::error_code{}, bytesWritten);
   });
 
-  // If shutdown() was called while this write was in flight, all the
-  // application bytes are now in Rudp's queue. Schedule the deferred
-  // close: Rudp will fire HS_CLOSE once sendBuf empties (or
-  // shutdownTimeout_ elapses, whichever comes first).
   closeAfterDrain();
 }
 
@@ -241,7 +225,6 @@ boost::system::error_code
 RudpStream::closeReasonToError(Rudp::CloseReason reason) {
   switch (reason) {
   case Rudp::CloseReason::PEER_CLOSED:
-    // Clean remote disconnect; classic eof for the Beast/Asio user.
     return boost::asio::error::eof;
   case Rudp::CloseReason::APPLICATION:
   case Rudp::CloseReason::IDLE:
@@ -249,9 +232,6 @@ RudpStream::closeReasonToError(Rudp::CloseReason reason) {
   case Rudp::CloseReason::REORDER_BREACH:
   case Rudp::CloseReason::PEER_RESTART:
   case Rudp::CloseReason::SEQNO_EXHAUSTED:
-    // Transport pulled out from under the stream. operation_aborted
-    // matches Asio's "the operation was cancelled out from under
-    // you." Application can call getCloseReason() for the cause.
     return boost::asio::error::operation_aborted;
   }
   return boost::asio::error::operation_aborted;

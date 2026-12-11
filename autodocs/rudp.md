@@ -6,34 +6,43 @@ Audience: AI agents working on or with the MINX RUDP layer.
 
 ## Overview
 
-**RUDP** is a reliable + unreliable transport for MINX, layered as a
-MINX_EXTENSION suite. It rides on top of MINX's connectionless UDP
-substrate and adds:
+**RUDP (v1)** is a reliable + unreliable transport for MINX, layered as a
+MINX_EXTENSION suite, with TCP-grade congestion control, loss detection,
+pacing, and end-to-end flow control. It rides on top of MINX's
+connectionless UDP substrate and adds:
 
 - A short handshake (OPEN / ACCEPT) that establishes per-channel
   session tokens between two peers, defending against off-path
-  injection.
-- A reliable in-order message stream per channel (cumulative ack +
-  32-bit SACK porosity bitmap).
+  injection, and exchanges initial flow-control windows and optional
+  static token-bucket ceilings.
+- A reliable in-order message stream per channel backed by QUIC RFC 9002–
+  style monotonic packet numbers, multi-range SACK blocks (up to 16
+  disjoint ranges), unambiguous RTT estimation (`min_rtt` / `srtt` /
+  `rttvar`), packet-threshold + time-threshold loss detection, Probe
+  Timeouts (PTO), and persistent-congestion collapse.
+- TCP CUBIC (RFC 9438) congestion control with HyStart++ (RFC 9406)
+  delay-based slow-start exit, Proportional Rate Reduction (RFC 6937),
+  and microsecond Earliest-Departure-Time (EDT) pacing.
+- End-to-end monotonic byte + message flow control (QUIC `MAX_DATA`
+  style) covering both the reorder buffer and `RudpStream`'s read buffer,
+  with zero-window probing and proactive window-update ACKs.
 - An optional unreliable datagram tail riding alongside each channel
   packet, out-of-band to the reliable bytes.
-- Per-channel token-bucket pacing (frozen at handshake completion).
+- Optional per-channel static token-bucket ceiling (frozen at handshake
+  completion, layered above CUBIC).
 - A passive state machine: no threads, no timers, no `io_context`.
-  Time and packet input come in from the application.
+  Time and packet input come in from the application, with event-driven
+  `nextDeadlineUs()` scheduling.
 
 **What it is NOT:**
 
-- Not a TCP replacement. Channels are message-oriented (≤ 1241 bytes
-  per reliable message); the byte-stream view is a layer on top
-  (`RudpStream`).
 - Not connection-multiplexing. Each (peer_addr, channel_id) is a
   distinct channel. The application picks `channel_id`s out-of-band.
-- Not adaptive. The token bucket uses static, peer-advertised rates.
-  No AIMD, no congestion control loop.
 - Not encrypted. Off-path injection is gated by a 64-bit session
   token derived from a pair of 8-byte nonces exchanged in the
   handshake. RUDP's CRC32C wire trailer catches corruption; nothing
   catches a deliberate on-path attacker who can read traffic.
+- Fixed 1280-byte MTU (no PMTU discovery), no TCP half-close.
 
 ---
 
@@ -49,10 +58,14 @@ src/
   rudp_stream.cpp  RudpStream implementation
 
 tests/
-  test_rudp.cpp        RudpSuite — FakeWire-based unit + integration tests
-  test_rudp_stream.cpp RudpStreamSuite — end-to-end RudpStream tests, two
-                       Rudp instances wired via a StreamWire glue, driven
-                       by a real io_context
+  test_rudp.cpp              RudpSuite — FakeWire-based unit + integration tests
+  test_rudp_stream.cpp       RudpStreamSuite — end-to-end RudpStream tests, two
+                             Rudp instances wired via a StreamWire glue, driven
+                             by a real io_context
+  test_rudp_v1_transport.cpp RudpV1TransportSuite — discrete-event bottleneck
+                             network simulator verifying RTT, CUBIC + HyStart++,
+                             PRR, pacing, SACK ranges, PTO, flow control, and
+                             multi-flow fairness
 ```
 
 External dependencies (RUDP layer only):
@@ -171,7 +184,7 @@ Non-copyable, non-movable.
 | `handshakeRetryInterval` | 200 ms | OPEN retry interval |
 | `handshakeMaxRetries` | 3 | Max OPEN retransmits |
 | `rngSeed` | 0 (= /dev/urandom) | Deterministic RNG seed for tests |
-| `baseTickInterval` | 100 ms | Pulse cadence |
+| `baseTickInterval` | 100 ms | Idle housekeeping heartbeat ceiling (0 = reactive mode, immediate ACKs) |
 
 Both ends advertise their `perChannel*` config in the handshake;
 the channel's effective bucket is `min(local, peer)` per parameter.
@@ -459,11 +472,26 @@ threshold. Returns the number actually evicted. Each fires
 ```cpp
 std::optional<ChannelMetrics> metricsFor(
   const SockAddr& peer, uint32_t channel_id) const;
+
+std::optional<TransportStats> transportStatsFor(
+  const SockAddr& peer, uint32_t channel_id) const;
 ```
 
 Snapshot by value; safe to hold across mutating Rudp calls.
-`memoryByteSeconds` lags by up to one pulse interval; call `tick()`
-first if a tight snapshot is needed.
+`transportStatsFor` exposes live congestion/RTT/flow-control diagnostics
+(`cwndBytes`, `ssthreshBytes`, `bytesInFlight`, `srttUs`, `minRttUs`,
+`rttvarUs`, `peerMaxDataBytes`, `txDataBytes`, `packetsSent`,
+`packetsLost`, `packetsRetransmitted`, `ptoCount`).
+
+```cpp
+void updateReceiveBuffer(const SockAddr& peer, uint32_t channel_id,
+                         size_t appBufferedBytes,
+                         size_t windowCapacityBytes = 0);
+```
+
+Optional receive-side flow-control feedback used automatically by
+`RudpStream` (custom `ChannelHandler`s that consume messages immediately
+do not need to call this).
 
 ### Debug / test inspection
 
@@ -480,19 +508,22 @@ Not part of the production API contract.
 
 ```cpp
 static constexpr uint64_t EXTENSION_ID = 0xFAB1CEC14742ULL;
-static constexpr uint8_t  VERSION_V0 = 0x00;
+static constexpr uint8_t  VERSION_V1 = 0x01;
+static constexpr uint8_t  VERSION = VERSION_V1;
 static constexpr uint8_t  SUBPROTO_HANDSHAKE = 0x00;
 static constexpr uint8_t  SUBPROTO_CHANNEL = 0x01;
-static constexpr uint64_t KEY_V0_HANDSHAKE = ...;
-static constexpr uint64_t KEY_V0_CHANNEL = ...;
-static constexpr uint64_t KEY_V0 = KEY_V0_CHANNEL; // alias for stdext registration
+static constexpr uint64_t KEY_V1_HANDSHAKE = ...;
+static constexpr uint64_t KEY_V1_CHANNEL = ...;
+static constexpr uint64_t KEY_V1 = KEY_V1_CHANNEL; // alias for stdext registration
+// Legacy KEY_V0 alias is also retained; MinxStdExtensions masks off the top 2 bytes.
 static constexpr const char* NAME = "MINX-RUDP";
 ```
 
-Wire size constants: `MAX_PACKET_SIZE = 1280`, `CRC_SIZE = 4`,
-`CHANNEL_HEADER_SIZE = 29`, `RELIABLE_MESSAGE_OVERHEAD = 6`,
-`MAX_PAYLOAD_PER_PACKET = 1247`, `MAX_MESSAGE_SIZE = 1241`,
-`MAX_RELIABLE_PER_PACKET = 255`.
+Wire size constants (v1): `MAX_PACKET_SIZE = 1280`, `CRC_SIZE = 4`,
+`CHANNEL_HEADER_SIZE = 40`, `ACK_BASE_SIZE = 9`,
+`ACK_EXTRA_RANGE_SIZE = 4`, `MAX_ACK_RANGES = 16`,
+`RELIABLE_MESSAGE_OVERHEAD = 6`, `MAX_PAYLOAD_PER_PACKET = 1227`,
+`MAX_MESSAGE_SIZE = 1221`, `MAX_RELIABLE_PER_PACKET = 255`.
 
 ### Threading
 
@@ -551,9 +582,13 @@ Non-copyable, non-movable.
 ```cpp
 using UnreliableSink = std::function<void(const Bytes& msg)>;
 void setUnreliableSink(UnreliableSink sink);
+
+void setMaxReceiveBufferBytes(std::size_t maxBytes);
 ```
 
-Install a sink for unreliable bytes. Default: silent drop.
+`setUnreliableSink` installs a sink for unreliable bytes (default: silent drop).
+`setMaxReceiveBufferBytes` optionally overrides the stream's advertised
+receive flow-control window (0 = inherit `RudpConfig::maxReorderBytesPerChannel`).
 
 ```cpp
 void close();
@@ -724,5 +759,5 @@ Things easy to get wrong but not obvious from the API alone.
 - **Per-peer channel cap defaults to 1.** Bump
   `RudpConfig::maxChannelsPerPeer` if multiple concurrent channels
   per peer are needed.
-- **`MAX_MESSAGE_SIZE = 1241`.** Larger payloads must be chunked by
+- **`MAX_MESSAGE_SIZE = 1221`.** Larger payloads must be chunked by
   the caller (or use `RudpStream`, which chunks internally).

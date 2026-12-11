@@ -9,14 +9,17 @@ LOG_MODULE_DISABLED("rudp")
 #include <crc32c/crc32c.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <span>
 
 namespace minx {
 
+namespace {
+
 // Bumps Rudp::dispatchDepth_ for a ChannelHandler callback so a re-entrant
 // closeChannel()/gc() defers teardown instead of freeing state a dispatch
 // loop still holds. Balanced on scope exit.
-namespace {
 struct DepthGuard {
   unsigned& depth;
   explicit DepthGuard(unsigned& d) : depth(d) { ++depth; }
@@ -25,39 +28,64 @@ struct DepthGuard {
   DepthGuard& operator=(const DepthGuard&) = delete;
 };
 
-// 32-bit reliable sequence numbers use plain integer compares for dedup
-// and porosity. Instead of serial-number arithmetic, close the channel
-// near the top of the space; the headroom exceeds the max in-flight
-// window, so the close completes before any id wraps. Upper layer reopens.
+// 32-bit sequence / packet numbers close before wraparound; upper layer reopens.
 constexpr uint32_t SEQNO_CLOSE_THRESHOLD = 0xFFFF0000u;
+
+// Time / scaling constants.
+constexpr uint64_t USEC_PER_SEC = 1'000'000ULL;
+constexpr uint64_t TOKEN_SCALE = USEC_PER_SEC;
+
+// RFC 9002 recovery & RTT constants.
+constexpr uint64_t INITIAL_RTT_US = 100'000ULL;          // 100 ms
+constexpr uint64_t TIMER_GRANULARITY_US = 1'000ULL;      // 1 ms
+constexpr uint64_t DEFAULT_MAX_ACK_DELAY_US = 25'000ULL; // 25 ms
+constexpr uint32_t PACKET_THRESHOLD = 3;                 // RFC 9002 kPacketThreshold
+constexpr uint64_t MAX_PTO_US = 10'000'000ULL;           // 10 s PTO backoff ceiling
+constexpr uint64_t ACK_DELAY_UNIT_US = 16ULL;            // wire ack_delay granularity
+
+// RFC 9438 CUBIC & pacing constants.
+constexpr uint64_t MSS = Rudp::MAX_PACKET_SIZE;         // 1280 bytes
+constexpr uint64_t INITIAL_CWND = 10 * MSS;             // IW10 = 12,800 bytes
+constexpr uint64_t MIN_CWND = 2 * MSS;                  // 2,560 bytes
+constexpr uint64_t MAX_CWND = 64ULL * 1024 * 1024;      // 64 MB safety ceiling
+constexpr double CUBIC_BETA = 0.7;
+constexpr double CUBIC_FAST_CONVERGENCE_FACTOR = 0.85;  // (1 + beta) / 2
+constexpr double CUBIC_C = 0.4;
+constexpr double CUBIC_ALPHA_AIMD = 3.0 * (1.0 - CUBIC_BETA) / (1.0 + CUBIC_BETA);
+
+// RFC 9406 HyStart++ slow-start exit constants.
+constexpr uint32_t HYSTART_MIN_RTT_SAMPLES = 8;
+constexpr uint64_t HYSTART_MIN_RTT_THRESH_US = 4'000ULL;   // 4 ms
+constexpr uint64_t HYSTART_MAX_RTT_THRESH_US = 16'000ULL;  // 16 ms
+constexpr uint64_t HYSTART_CSS_GROWTH_DIVISOR = 4;
+constexpr uint32_t HYSTART_CSS_ROUNDS = 5;
+constexpr uint64_t HYSTART_MIN_CWND = 16 * MSS;
+
+// Per-call send burst cap so one wakeup never starves other channels or
+// overwhelms the kernel UDP SNDBUF in a single synchronous burst.
+constexpr size_t MAX_PACKETS_PER_EMIT = 64;
+
+// Zero-window probe bounds.
+constexpr uint64_t ZWP_MIN_US = 100'000ULL;  // 100 ms
+constexpr uint64_t ZWP_MAX_US = 2'000'000ULL; // 2 s
+
+// Wire body sizes (excluding 8-byte stdext routing key and 4-byte CRC trailer).
+constexpr size_t HANDSHAKE_HEADER_SIZE = 4 + 1;
+// channel_id(4) + kind(1) + nonce(8) + rate(4) + burst(4) + init_max_data(4) + init_rwnd_msgs(2)
+constexpr size_t HANDSHAKE_OPEN_ACCEPT_BODY_SIZE = HANDSHAKE_HEADER_SIZE + 8 + 4 + 4 + 4 + 2; // 27
+// channel_id(4) + kind(1) + session_token(8)
+constexpr size_t HANDSHAKE_CLOSE_BODY_SIZE = HANDSHAKE_HEADER_SIZE + 8; // 13
+// channel_id(4) + token(8) + pkt_num(4) + flags(1) + max_data(8) + rwnd_msgs(2) + solid_ack(4) + reliable_count(1)
+constexpr size_t CHANNEL_FIXED_BODY_HEADER = Rudp::CHANNEL_HEADER_SIZE - MinxStdExtensions::KEY_SIZE; // 32
+
+constexpr uint64_t NO_DEADLINE = std::numeric_limits<uint64_t>::max();
+
 } // namespace
 
 // ===========================================================================
 // CRC32C wire integrity
 // ===========================================================================
-//
-// Every RUDP datagram carries a 4-byte CRC32C trailer covering the
-// entire on-wire packet (routing key + body). The trailer is appended
-// by the send path (appendCrc32cTrailer) and checked + stripped by
-// onPacket (verifyAndStripCrc32cTrailer). Corruption that sneaks past
-// UDP's 16-bit checksum — router bit flips, memory corruption, etc.
-// — is caught here and the packet is dropped as if it had never
-// arrived; RUDP's retransmit handles recovery transparently.
-//
-// The CRC covers the routing key (8 bytes, serialized BE) + the body
-// bytes (what MinxStdExtensions hands to onPacket() as `payload`,
-// minus the last 4 bytes which ARE the trailer). Computing with
-// crc32c_extend lets us hash the two ranges as a single logical
-// stream without a copy.
-//
-// Hardware-accelerated on x86-64 via SSE4.2 (detected at runtime by
-// the google/crc32c library). Sub-microsecond per packet; free
-// compared to a UDP send.
 
-// CRC32C over [key BE | body]. Key encoding goes through minx::Buffer
-// to guarantee identical BE serialization to the put<uint64_t>() calls
-// in the emit functions; receivers must verify with the same routing
-// key the sender used.
 static uint32_t computeCrc32cOverKeyAndBody(
     uint64_t key, const uint8_t* body, size_t bodyLen) {
   Bytes keyBytes;
@@ -72,14 +100,6 @@ static uint32_t computeCrc32cOverKeyAndBody(
   return acc;
 }
 
-// Called by every emit function after pkt is fully built. pkt at
-// this point is the full on-wire datagram (routing key + body),
-// which is what the peer's UDP socket will see. We compute CRC32C
-// over it and append 4 BE bytes via Buffer — same serialization the
-// put<uint32_t>() calls in the emit functions use, so receivers
-// decode the trailer with the same ConstBuffer primitives. Caller
-// must have left CRC_SIZE of headroom in whatever budget math it
-// did.
 static void appendCrc32cTrailer(Bytes& pkt) {
   const auto* data = reinterpret_cast<const uint8_t*>(pkt.data());
   uint32_t crc = ::crc32c_value(data, pkt.size());
@@ -90,35 +110,23 @@ static void appendCrc32cTrailer(Bytes& pkt) {
   tail.put<uint32_t>(crc);
 }
 
-// Returns true if the trailer checks out; `payload` is mutated to
-// remove the 4-byte trailer. Returns false on length-too-short or
-// mismatch; in the false case payload may have been truncated.
-// Caller must treat "false" as "drop the packet, take no action".
-static bool verifyAndStripCrc32cTrailer(
-    uint64_t key, Bytes& payload) {
-  if (payload.size() < Rudp::CRC_SIZE) return false;
+// Zero-copy verification: returns a span over the body (without the 4-byte
+// trailer) on success, or std::nullopt on too-short / CRC mismatch.
+static std::optional<std::span<const uint8_t>> verifyCrc32cTrailer(
+    uint64_t key, const Bytes& payload) {
+  if (payload.size() < Rudp::CRC_SIZE)
+    return std::nullopt;
   const size_t bodyLen = payload.size() - Rudp::CRC_SIZE;
   const auto* data = reinterpret_cast<const uint8_t*>(payload.data());
-  uint32_t expected = computeCrc32cOverKeyAndBody(key, data, bodyLen);
+  const uint32_t expected = computeCrc32cOverKeyAndBody(key, data, bodyLen);
   ConstBuffer tail(payload);
   tail.setReadPos(bodyLen);
-  uint32_t got = tail.get<uint32_t>();
-  if (expected != got) return false;
-  payload.resize(bodyLen);
-  return true;
+  const uint32_t got = tail.get<uint32_t>();
+  if (expected != got)
+    return std::nullopt;
+  return std::span<const uint8_t>(data, bodyLen);
 }
 
-// ===========================================================================
-// File-static helpers
-// ===========================================================================
-//
-// Read a variable-length slice of bytes from the middle of a
-// ConstBuffer. The AutoBuffer API exposes fixed-size typed reads
-// (get<T>) and drain-to-end reads (getRemainingBytesSpan), but no
-// "consume N bytes as a Bytes" primitive — that's what this is.
-//
-// The caller must have verified `buf.getRemainingBytesCount() >= len`
-// before calling. No bounds check in here.
 static Bytes readSliceBytes(ConstBuffer& buf, size_t len) {
   const size_t start = buf.getReadPos();
   const auto backing = buf.getBackingSpan();
@@ -129,98 +137,84 @@ static Bytes readSliceBytes(ConstBuffer& buf, size_t len) {
 }
 
 // ===========================================================================
-// Per-channel token bucket — formal model
-// ===========================================================================
-//
-// Each ESTABLISHED channel carries a token bucket that paces how fast
-// we put bytes on the wire for that channel. The bucket is
-// characterized by two parameters:
-//
-//     R  — refill rate, in bytes per second
-//     C  — capacity (maximum burst), in bytes
-//
-// The bucket holds tokens(t) at time t. The capacity ceiling gives
-//
-//     0 ≤ tokens(t) ≤ C
-//
-// with the initial state at handshake completion
-//
-//     tokens(t₀) = C          (start full → allow an immediate full burst)
-//
-// Refill rule (continuous, evaluated lazily at each operation):
-//
-//     tokens(t) = min(C, tokens(t_prev) + R × (t − t_prev))
-//
-// where t and t_prev are in microseconds. The multiplication is
-// performed in scaled integer units — 1 byte = 1,000,000 micro-bytes —
-// so fractional refills are preserved exactly without floating point.
-//
-// Charge rule — charge(B, t):   [check-then-act, NOT check-before-act]
-//
-//     tokens(t) ← max(0, tokens(t) − B)
-//     exhausted ← (tokens(t) == 0)
-//
-//     The packet has ALREADY BEEN SENT before charge is called. The
-//     bucket does not refuse packets — it absorbs the charge and then
-//     sets an "exhausted" latch if tokens have hit zero. The caller
-//     checks the latch at the top of every burst iteration (AFTER a
-//     lazy refill that may have cleared it); if set, the burst stops
-//     WITHOUT building or sending another packet.
-//
-//     This deliberately allows a one-packet overshoot per exhaustion
-//     cycle: a bucket with 1 token remaining still permits a full-MTU
-//     send and then latches. Over time the average rate converges to
-//     R within a tolerance of one MTU per cycle, with zero "will this
-//     packet fit?" pre-check math and no rollback of iterators or
-//     queued unreliable data. The simplicity is the feature.
-//
-// Negotiation (handshake):
-//
-//     Each side advertises its LOCAL configuration (R_local, C_local)
-//     in its OPEN/ACCEPT packet. The channel's effective bucket is
-//
-//         R_eff = min(R_local, R_peer)
-//         C_eff = min(C_local, C_peer)
-//
-//     "Smaller config wins" on both parameters, independently. This
-//     guarantees that (a) neither side floods the other beyond what it
-//     has declared it is willing to receive, and (b) the channel's
-//     effective rate is always ≤ what each side is willing to source.
-//
-// Sentinel value (UNLIMITED):
-//
-//     RudpConfig::PER_CHANNEL_UNLIMITED == UINT32_MAX means "no limit
-//     on this side." If after negotiation either R_eff or C_eff is
-//     UNLIMITED, the bucket is disabled for that channel and both
-//     refillChannelBucket / chargeChannelBucket are no-ops. This is
-//     the default, making token-bucket pacing opt-in via config.
-//
-// Layer placement:
-//
-//     Token buckets live in RUDP, not MINX, because pacing is the
-//     application's PRIOR KNOWLEDGE of the link — the bucket encodes
-//     static, operator-supplied rates that do not need in-band
-//     feedback. Each RUDP channel has its own independent bucket. A
-//     MINX socket carrying P peers × M channels-per-peer effectively
-//     shapes P × M × R_eff bytes/sec total, so the operator's sizing
-//     rule is
-//
-//         link_rate ≥ P_max × M_max × R_eff
-//
-//     and is pure static configuration. No adaptive/AIMD loop is
-//     required and none is present.
+// RxAckTracker — disjoint descending packet-number intervals
 // ===========================================================================
 
-// Microseconds per second. Used in two unrelated places: the byte-
-// bucket scale (1 byte == USEC_PER_SEC scaled units) and the metric
-// integral's seconds/microseconds split. The literal would otherwise
-// repeat ~5x with no name.
-static constexpr uint64_t USEC_PER_SEC = 1'000'000ULL;
+std::pair<bool, bool> Rudp::RxAckTracker::record(uint32_t pktNum,
+                                                 uint64_t nowUs) {
+  if (ranges.empty()) {
+    ranges.emplace_back(pktNum, pktNum);
+    largestPkt = pktNum;
+    largestPktTimeUs = nowUs;
+    return {true, false};
+  }
 
-// Scale factor: 1 byte == TOKEN_SCALE units in bucketTokensScaled. We
-// work in scaled integer units so that (R bytes/sec) × (Δt µs) divides
-// cleanly: R × Δt_us is exactly the number of micro-bytes to add.
-static constexpr uint64_t TOKEN_SCALE = USEC_PER_SEC;
+  // O(1) hot path: strictly next in-order packet.
+  const uint64_t topHigh = ranges[0].second;
+  if (static_cast<uint64_t>(pktNum) == topHigh + 1) {
+    ranges[0].second = pktNum;
+    largestPkt = pktNum;
+    largestPktTimeUs = nowUs;
+    return {true, ranges.size() > 1};
+  }
+
+  // Jump ahead of highest seen → gap created.
+  if (pktNum > ranges[0].second) {
+    ranges.insert(ranges.begin(), {pktNum, pktNum});
+    if (ranges.size() > MAX_TRACKED_RANGES) {
+      ranges.resize(MAX_TRACKED_RANGES);
+    }
+    largestPkt = pktNum;
+    largestPktTimeUs = nowUs;
+    return {true, true};
+  }
+
+  // Out-of-order or duplicate (pktNum <= ranges[0].second).
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    auto& r = ranges[i];
+    if (pktNum >= r.first && pktNum <= r.second) {
+      return {false, false}; // duplicate
+    }
+    if (static_cast<uint64_t>(pktNum) == static_cast<uint64_t>(r.second) + 1) {
+      r.second = pktNum;
+      // Merge with previous (higher) range if now adjacent.
+      if (i > 0 && static_cast<uint64_t>(pktNum) + 1 == ranges[i - 1].first) {
+        ranges[i - 1].first = r.first;
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i));
+      }
+      return {true, true};
+    }
+    if (r.first > 0 && pktNum == r.first - 1) {
+      r.first = pktNum;
+      // Merge with next (lower) range if now adjacent.
+      if (i + 1 < ranges.size() &&
+          static_cast<uint64_t>(ranges[i + 1].second) + 1 == pktNum) {
+        r.first = ranges[i + 1].first;
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(i + 1));
+      }
+      return {true, true};
+    }
+    if (pktNum > r.second) {
+      ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i),
+                    {pktNum, pktNum});
+      if (ranges.size() > MAX_TRACKED_RANGES) {
+        ranges.resize(MAX_TRACKED_RANGES);
+      }
+      return {true, true};
+    }
+  }
+
+  // Below all tracked ranges.
+  if (ranges.size() < MAX_TRACKED_RANGES) {
+    ranges.emplace_back(pktNum, pktNum);
+    return {true, true};
+  }
+  return {false, false};
+}
+
+// ===========================================================================
+// Per-channel static token bucket ceiling (optional)
+// ===========================================================================
 
 void Rudp::initChannelBucket(ChannelState& cs, uint32_t peerRate,
                              uint32_t peerBurst) {
@@ -259,15 +253,10 @@ void Rudp::refillChannelBucket(ChannelState& cs) {
     const uint64_t dt = now_us - cs.bucketLastRefillUs;
     const uint64_t rate = cs.bucketRateBps;
     const uint64_t deficit = cap_scaled - cs.bucketTokensScaled;
-    // dt needed to top up to full: ceil(deficit / rate). If we have
-    // more elapsed time than that, just snap to full — avoids any
-    // chance of overflow in the rate*dt multiplication.
     const uint64_t maxUsefulDt = (deficit + rate - 1) / rate;
     if (dt >= maxUsefulDt) {
       cs.bucketTokensScaled = cap_scaled;
     } else {
-      // rate × dt < rate × maxUsefulDt ≤ deficit + rate, so the
-      // product is bounded well below 2⁶³ for any uint32 config.
       cs.bucketTokensScaled += rate * dt;
       if (cs.bucketTokensScaled > cap_scaled) {
         cs.bucketTokensScaled = cap_scaled;
@@ -276,7 +265,6 @@ void Rudp::refillChannelBucket(ChannelState& cs) {
   }
   cs.bucketLastRefillUs = now_us;
 
-  // Clear the exhaustion latch as soon as any positive balance exists.
   if (cs.bucketTokensScaled > 0) {
     cs.bucketExhausted = false;
   }
@@ -288,15 +276,10 @@ void Rudp::chargeChannelBucket(ChannelState& cs, size_t bytes) {
 
   const uint64_t cost_scaled = static_cast<uint64_t>(bytes) * TOKEN_SCALE;
   if (cost_scaled >= cs.bucketTokensScaled) {
-    // Underflow — saturate to zero and latch the bucket as exhausted.
-    // The packet has already been sent; we tolerate the overshoot.
     cs.bucketTokensScaled = 0;
     cs.bucketExhausted = true;
   } else {
     cs.bucketTokensScaled -= cost_scaled;
-    // Note: we do NOT latch here on cs.bucketTokensScaled == 0 because
-    // the branch above already covers that case (cost_scaled == tokens
-    // enters the "underflow" arm via the >= test).
   }
 }
 
@@ -309,22 +292,20 @@ Rudp::Rudp(Listener* listener, RudpConfig config, Minx* minx)
       listener_(listener),
       minx_(minx),
       rng_(config.rngSeed != 0 ? Csprng(config.rngSeed, 0) : Csprng()) {
-  // Listener is mandatory. The whole API funnels through it; running
-  // without one is never useful — even the simplest test wires a
-  // SendListener to capture outbound bytes.
   assert(listener_ != nullptr && "Rudp: listener must not be null");
-  // Cache config-derived constants so we don't keep re-converting
-  // chrono::microseconds → uint64 on every call. baseTickInterval == 0
-  // is a special "no pacing" mode where every external call fires
-  // exactly one pulse (used by tests and by applications that want
-  // full reactive operation without the periodic floor).
   baseTickIntervalUs_ = static_cast<uint64_t>(config_.baseTickInterval.count());
+  // baseTickInterval == 0 is the reactive / zero-delay mode (immediate ACKs);
+  // otherwise use standard 25 ms delayed ACK (capped by baseTickInterval).
+  maxAckDelayUs_ = (baseTickIntervalUs_ == 0)
+                     ? 0
+                     : std::min<uint64_t>(DEFAULT_MAX_ACK_DELAY_US,
+                                          baseTickIntervalUs_);
   channelInactivityUs_ =
     static_cast<uint64_t>(config_.channelInactivityTimeout.count());
   handshakeRetryUs_ =
     static_cast<uint64_t>(config_.handshakeRetryInterval.count());
-  LOGTRACE << "Rudp" << VAR(HEXU64(KEY_V0_HANDSHAKE))
-           << VAR(HEXU64(KEY_V0_CHANNEL)) << VAR(baseTickIntervalUs_);
+  LOGTRACE << "Rudp v1" << VAR(HEXU64(KEY_V1_HANDSHAKE))
+           << VAR(HEXU64(KEY_V1_CHANNEL)) << VAR(baseTickIntervalUs_);
 }
 
 Rudp::~Rudp() { LOGTRACE << "~Rudp"; }
@@ -348,8 +329,37 @@ uint64_t Rudp::sessionToken(const SockAddr& peer, uint32_t channel_id) const {
   return cs ? cs->sessionToken : 0;
 }
 
+std::optional<Rudp::ChannelMetrics>
+Rudp::metricsFor(const SockAddr& peer, uint32_t channel_id) const {
+  const auto* cs = findChannel(peer, channel_id);
+  if (!cs)
+    return std::nullopt;
+  return cs->metrics;
+}
+
+std::optional<Rudp::TransportStats>
+Rudp::transportStatsFor(const SockAddr& peer, uint32_t channel_id) const {
+  const auto* cs = findChannel(peer, channel_id);
+  if (!cs)
+    return std::nullopt;
+  TransportStats st;
+  st.cwndBytes = cs->cwnd;
+  st.ssthreshBytes = cs->ssthresh;
+  st.bytesInFlight = cs->bytesInFlight;
+  st.srttUs = cs->srttUs;
+  st.minRttUs = cs->minRttUs;
+  st.rttvarUs = cs->rttvarUs;
+  st.peerMaxDataBytes = cs->peerMaxDataBytes;
+  st.txDataBytes = cs->txDataBytes;
+  st.packetsSent = cs->packetsSent;
+  st.packetsLost = cs->packetsLost;
+  st.packetsRetransmitted = cs->packetsRetransmitted;
+  st.ptoCount = cs->totalPtoCount;
+  return st;
+}
+
 // ===========================================================================
-// Write-path back-pressure callbacks — setters + fire helpers
+// Channel lifecycle / handlers / abuse / metrics
 // ===========================================================================
 
 void Rudp::eraseChannelSilent(const SockAddr& peer, uint32_t channel_id) {
@@ -365,10 +375,6 @@ void Rudp::eraseChannelSilent(const SockAddr& peer, uint32_t channel_id) {
 void Rudp::wireHandler(const SockAddr& peer, uint32_t channel_id,
                        ChannelState& cs,
                        std::shared_ptr<ChannelHandler> handler) {
-  // Inject the back-references the handler will use to push /
-  // closeChannel / etc. from inside its event methods. Then store
-  // the shared_ptr on the channel and fire onOpened — earliest
-  // event in the lifecycle.
   handler->rudp_ = this;
   handler->peer_ = peer;
   handler->cid_ = channel_id;
@@ -381,10 +387,7 @@ void Rudp::wireHandler(const SockAddr& peer, uint32_t channel_id,
 }
 
 bool Rudp::registerChannel(const SockAddr& peer, uint32_t channel_id,
-                        std::shared_ptr<ChannelHandler> handler) {
-  // Programmer-error guard: re-registering an existing channel is
-  // not supported (use channelHandler() to inspect the existing
-  // handler if you need to).
+                           std::shared_ptr<ChannelHandler> handler) {
   if (findChannel(peer, channel_id) != nullptr) {
     LOGDEBUG << "registerChannel: already registered" << SVAR(peer)
              << VAR(channel_id);
@@ -392,26 +395,20 @@ bool Rudp::registerChannel(const SockAddr& peer, uint32_t channel_id,
   }
   ChannelState* cs = getOrCreateChannel(peer, channel_id);
   if (!cs) {
-    return false; // per-peer channel cap
+    return false;
   }
   wireHandler(peer, channel_id, *cs, std::move(handler));
-  // onOpened may have closed the channel (CLOSED, not freed). Reap it
-  // rather than resurrect it into OPEN_SENT.
   if (cs->handshakeState == HandshakeState::CLOSED) {
     destroyChannel(peer, channel_id, *cs, cs->closeReason);
     eraseChannelSilent(peer, channel_id);
     return true;
   }
-  // Kick off the handshake: outbound registration is the application's
-  // declaration "I want this channel," and the wire-level cost of
-  // owning a channel is the OPEN. State IDLE → OPEN_SENT here so
-  // the next pulse emits the OPEN packet (no need for the app to
-  // call push() with dummy data just to start the handshake).
   cs->weInitiated = true;
   cs->nonceLocal = rng_.next();
   cs->handshakeState = HandshakeState::OPEN_SENT;
   cs->handshakeRetries = 0;
   cs->lastHandshakeAttemptUs = currentTimeUs_;
+  cs->hasFirstHandshakeSent = false;
   return true;
 }
 
@@ -426,54 +423,20 @@ void Rudp::reportAbuse(const SockAddr& peer, uint32_t channel_id,
   LOGDEBUG << "abuse signal" << SVAR(peer) << VAR(channel_id) << VAR(signal);
   if (minx_) {
     if (isStrongAbuseSignal(signal)) {
-      // Strong signal: immediate ban. MINX's ipFilter drops subsequent
-      // UDP packets from this peer's prefix. Minx::banAddress already
-      // short-circuits for loopback under trustLoopback.
       minx_->banAddress(peer.address());
     } else {
-      // Soft signal: feed MINX's count-min-sketch spam filter and let
-      // its threshold decide. One-off is noise; recurring is abuse.
-      // We ignore the boolean return: by the time it would say "over
-      // threshold" the filter is already dropping that peer's packets
-      // at MINX dispatch, which is the action we'd take anyway.
       (void)minx_->checkSpam(peer.address(), /*alsoUpdate=*/true);
     }
   }
-  // Observability: every signal goes to the listener regardless of
-  // whether minx_ was provided. Tests pass null Minx and observe via
-  // the listener alone.
   listener_->onAbuse(peer, channel_id, signal);
 }
 
-// ===========================================================================
-// Per-channel metrics — buffer integral + lookup + centralized teardown
-// ===========================================================================
-
 size_t Rudp::channelBufferBytes(const ChannelState& cs) const {
-  // Sum the application-visible memory the channel is currently
-  // holding. The numbers in cs.* are already maintained by the
-  // existing code paths; this helper just totals them on demand.
-  size_t total = cs.reorderBytes;
-  total += cs.pendingUnreliable.size();
-  for (const auto& kv : cs.sendBuf) {
-    total += kv.second.size();
-  }
-  for (const auto& m : cs.preEstablishedQueue) {
-    total += m.size();
-  }
-  return total;
+  return cs.reorderBytes + cs.pendingUnreliable.size() + cs.sendBufBytes +
+         cs.preEstablishedBytes;
 }
 
 void Rudp::updateMemoryIntegral(ChannelState& cs) {
-  // Lazy advance of memoryByteSeconds to currentTimeUs_. Called from
-  // doPulseWork (per pulse) and destroyChannel (final). Cheap:
-  // O(sendBuf size) for the buffer sum, with sendBuf bounded by
-  // maxReorderMessagesPerChannel (1024 by default).
-  //
-  // We accumulate in byte-microseconds (buf × dt_us) and carry the
-  // sub-second remainder across calls. Splitting dt into seconds and
-  // microseconds before multiplying avoids overflow at long idle
-  // intervals (a never-touched channel could see dt of weeks).
   if (currentTimeUs_ <= cs.metricsLastUpdateUs) {
     cs.metricsLastUpdateUs = currentTimeUs_;
     return;
@@ -482,27 +445,11 @@ void Rudp::updateMemoryIntegral(ChannelState& cs) {
   const uint64_t buf = static_cast<uint64_t>(channelBufferBytes(cs));
   cs.metricsLastUpdateUs = currentTimeUs_;
   if (buf == 0) {
-    // No buffers held in this interval — integral doesn't move,
-    // remainder stays where it was.
     return;
   }
-  // Whole seconds of dt go straight into byte-seconds.
-  //
-  // Overflow analysis. buf is bounded by the per-channel reorder cap
-  // (~1 MB ≈ 2^20). dt_us_rem < USEC_PER_SEC ≈ 2^20, so buf * dt_us_rem
-  // ≤ 2^40 — comfortably below 2^64. dt_s is dt / USEC_PER_SEC, so
-  // buf * dt_s could theoretically overflow only if the channel
-  // survives ~3 million years of wall-clock with a full-megabyte
-  // buffer the entire time. Not a realistic scenario; uint64
-  // wraparound here is left as a documented (impossible-to-hit) edge.
   const uint64_t dt_s = dt / USEC_PER_SEC;
   const uint64_t dt_us_rem = dt % USEC_PER_SEC;
   cs.metrics.memoryByteSeconds += buf * dt_s;
-  // Sub-second portion accumulates in the remainder; overflow into
-  // byte-seconds whenever the remainder crosses USEC_PER_SEC. The
-  // remainder is bounded above by buf * USEC_PER_SEC + USEC_PER_SEC
-  // < 2^41, so adding can't itself wrap; we only need one carry into
-  // byte-seconds.
   cs.metricsMemRemainderUs += buf * dt_us_rem;
   if (cs.metricsMemRemainderUs >= USEC_PER_SEC) {
     cs.metrics.memoryByteSeconds += cs.metricsMemRemainderUs / USEC_PER_SEC;
@@ -510,30 +457,13 @@ void Rudp::updateMemoryIntegral(ChannelState& cs) {
   }
 }
 
-std::optional<Rudp::ChannelMetrics>
-Rudp::metricsFor(const SockAddr& peer, uint32_t channel_id) const {
-  const auto* cs = findChannel(peer, channel_id);
-  if (!cs) return std::nullopt;
-  return cs->metrics;
-}
-
 void Rudp::destroyChannel(const SockAddr& peer, uint32_t channel_id,
                           ChannelState& cs, CloseReason reason) {
-  // 1) Final metrics integral update so the listener's onClosed sees
-  //    a closed-out memoryByteSeconds when it calls metricsFor().
   updateMemoryIntegral(cs);
-  // 2) The observer gets the final metrics, which go away with the channel.
   if (closedObserver_) {
     DepthGuard g(dispatchDepth_);
     closedObserver_(peer, channel_id, cs.metrics);
   }
-  // 3) handler->onClosed fires exactly once per registered channel.
-  //    Move the shared_ptr out before invoking so we can drop
-  //    Rudp's ref AFTER the call returns (the handler can rely on
-  //    being alive during onClosed) without the call site needing
-  //    to do its own ownership dance. The handler reads (peer, cid)
-  //    via its protected accessors, which were injected at
-  //    registration.
   if (auto handler = std::move(cs.handler)) {
     cs.handler.reset();
     cs.handlerEstablished = false;
@@ -541,8 +471,6 @@ void Rudp::destroyChannel(const SockAddr& peer, uint32_t channel_id,
       DepthGuard g(dispatchDepth_);
       handler->onClosed(reason);
     }
-    // handler shared_ptr drops here when the local goes out of
-    // scope, releasing Rudp's ref. App-side refs (if any) survive.
   }
 }
 
@@ -580,7 +508,7 @@ std::ostream& operator<<(std::ostream& os, Rudp::AbuseSignal s) {
 }
 
 // ===========================================================================
-// Local state management — close / gc
+// Local state management — close / gc / persistence / receive-window feedback
 // ===========================================================================
 
 void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
@@ -595,49 +523,29 @@ void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
     return;
   ChannelState& cs = cit->second;
 
-  // Graceful "drain then close" path: timeout > 0 and channel is
-  // ESTABLISHED. Mark the channel so the pulse loop fires HS_CLOSE
-  // when sendBuf empties (or the deadline elapses, whichever comes
-  // first). For non-ESTABLISHED channels, graceful is meaningless
-  // (no session token, no reliable byte stream to drain) — fall
-  // through to immediate teardown. A second closeChannel call on
-  // an already-marked channel escalates to immediate (RST).
   if (timeout.count() > 0 &&
-      cs.handshakeState == HandshakeState::ESTABLISHED &&
-      !cs.closeOnDrain) {
+      cs.handshakeState == HandshakeState::ESTABLISHED && !cs.closeOnDrain) {
     cs.closeOnDrain = true;
     cs.closeOnDrainReason = reason;
-    cs.closeOnDrainDeadlineUs = currentTimeUs_ +
-      static_cast<uint64_t>(timeout.count());
-    LOGTRACE << "closeChannel deferred (drain then close)"
-             << SVAR(peer) << VAR(channel_id) << VAR(reason)
-             << VAR(timeout.count());
+    cs.closeOnDrainDeadlineUs =
+      currentTimeUs_ + static_cast<uint64_t>(timeout.count());
+    LOGTRACE << "closeChannel deferred (drain then close)" << SVAR(peer)
+             << VAR(channel_id) << VAR(reason) << VAR(timeout.count());
+    foldChannelDeadline(cs);
     return;
   }
 
   LOGTRACE << "closeChannel" << SVAR(peer) << VAR(channel_id) << VAR(reason);
-  // Best-effort teardown hint to the peer. Only meaningful once both
-  // sides agree on a session_token — emit for ESTABLISHED only. Other
-  // states have no mutually-known token, so silently drop as before
-  // (the peer's handshake retry / idle-GC will notice on its own).
   if (cs.handshakeState == HandshakeState::ESTABLISHED) {
-    emitHandshakeClose(peer, channel_id, cs); // charges bytesSent internally
+    emitHandshakeClose(peer, channel_id, cs);
   }
 
-  // Re-entrant call (inside a handler callback): a dispatch loop still
-  // holds this ChannelState& / a reorderBuf iterator, so destroy + erase
-  // here is a use-after-free. Mark CLOSED and let the doPulseWork() sweep
-  // reap it. onClosed then fires from the sweep, not nested in the handler
-  // (which could otherwise free itself mid-callback).
   if (dispatchDepth_ > 0) {
     cs.handshakeState = HandshakeState::CLOSED;
     cs.closeReason = reason;
     return;
   }
 
-  // Centralized teardown: final integral update + Listener::onClosed,
-  // done before erase so the listener can call metricsFor() to read
-  // final values. The reason is forwarded to the listener.
   destroyChannel(peer, channel_id, cs, reason);
   peerState.channels.erase(cit);
   if (peerState.channels.empty()) {
@@ -648,9 +556,6 @@ void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
 size_t Rudp::gc(std::chrono::microseconds idleThreshold) {
   const uint64_t thresholdUs = static_cast<uint64_t>(idleThreshold.count());
   size_t evicted = 0;
-
-  // Re-entrant call: mark idle channels CLOSED for the sweep instead of
-  // erasing inline, which would invalidate an outer iterator.
   const bool reentrant = dispatchDepth_ > 0;
 
   for (auto pit = peers_.begin(); pit != peers_.end();) {
@@ -693,12 +598,31 @@ size_t Rudp::gc(std::chrono::microseconds idleThreshold) {
 void Rudp::setChannelPersistent(const SockAddr& peer, uint32_t channel_id,
                                 bool persistent) {
   ChannelState* cs = findChannel(peer, channel_id);
-  if (!cs) return;
+  if (!cs)
+    return;
   cs->persistent = persistent;
 }
 
+void Rudp::updateReceiveBuffer(const SockAddr& peer, uint32_t channel_id,
+                               size_t appBufferedBytes,
+                               size_t windowCapacityBytes) {
+  ChannelState* cs = findChannel(peer, channel_id);
+  if (!cs || cs->handshakeState == HandshakeState::CLOSED)
+    return;
+
+  cs->rxAppBufferedBytes = appBufferedBytes;
+  if (windowCapacityBytes > 0) {
+    cs->rxWindowCapacityBytes =
+      std::max<size_t>(windowCapacityBytes, MAX_MESSAGE_SIZE);
+  }
+
+  if (cs->handshakeState == HandshakeState::ESTABLISHED) {
+    maybeEmitWindowUpdate(peer, channel_id, *cs);
+  }
+}
+
 // ===========================================================================
-// Channel state lookup / creation
+// Channel lookup / creation / reset
 // ===========================================================================
 
 Rudp::ChannelState* Rudp::findChannel(const SockAddr& peer,
@@ -721,18 +645,14 @@ const Rudp::ChannelState* Rudp::findChannel(const SockAddr& peer,
 
 Rudp::ChannelState* Rudp::getOrCreateChannel(const SockAddr& peer,
                                              uint32_t channel_id) {
-  auto& peerState = peers_[peer]; // creates if absent
+  auto& peerState = peers_[peer];
   auto cit = peerState.channels.find(channel_id);
   if (cit != peerState.channels.end()) {
     return &cit->second;
   }
-  // Channel cap check before allocating a new one
   if (peerState.channels.size() >= config_.maxChannelsPerPeer) {
     LOGDEBUG << "channel cap reached for peer" << SVAR(peer)
              << VAR(peerState.channels.size());
-    // If we just created an empty PeerState, and this is its first attempted
-    // channel which we're rejecting, leave the empty PeerState behind — the
-    // GC will clean it up. Cheap.
     return nullptr;
   }
   auto& cs = peerState.channels[channel_id];
@@ -743,60 +663,528 @@ Rudp::ChannelState* Rudp::getOrCreateChannel(const SockAddr& peer,
 void Rudp::resetChannel(ChannelState& cs) {
   cs = ChannelState{};
   cs.lastActivityUs = currentTimeUs_;
-  // Anchor the memory-integral clock at creation so the first
-  // updateMemoryIntegral on this channel computes a sensible dt.
-  // promoteToEstablished re-anchors at the ESTABLISHED transition so
-  // the integral effectively measures post-handshake lifetime; the
-  // pre-handshake interval contributes zero to memoryByteSeconds.
   cs.metricsLastUpdateUs = currentTimeUs_;
+  cs.rxWindowCapacityBytes = config_.maxReorderBytesPerChannel;
+  cs.peerMaxDataBytes = config_.maxReorderBytesPerChannel;
+  cs.peerMaxMsgId = static_cast<uint32_t>(
+    std::min<size_t>(config_.maxReorderMessagesPerChannel,
+                     std::numeric_limits<uint32_t>::max()));
+  cs.srttUs = INITIAL_RTT_US;
+  cs.rttvarUs = INITIAL_RTT_US / 2;
+  cs.cwnd = INITIAL_CWND;
+  cs.ssthresh = std::numeric_limits<uint64_t>::max();
 }
+
+uint64_t Rudp::deriveSessionToken(uint64_t na, uint64_t nb) { return na ^ nb; }
 
 // ===========================================================================
-// Cryptographic-ish helpers
+// Flow control, RTT, RFC 9002 recovery, CUBIC + PRR, EDT pacing
 // ===========================================================================
 
-uint64_t Rudp::deriveSessionToken(uint64_t na, uint64_t nb) {
-  // v0: simple XOR. Both sides need both nonces to compute it; an
-  // off-path attacker who didn't see one of them (because it was in
-  // a packet sent to the legitimate IP) cannot reconstruct. v0+ may
-  // strengthen this by mixing in channel_id and a domain separator.
-  return na ^ nb;
+uint64_t Rudp::computeLocalMaxDataBytes(const ChannelState& cs) const {
+  const uint64_t consumed = (cs.rxBytesDelivered >= cs.rxAppBufferedBytes)
+                              ? (cs.rxBytesDelivered - cs.rxAppBufferedBytes)
+                              : 0;
+  const uint64_t cap = static_cast<uint64_t>(cs.rxWindowCapacityBytes);
+  const uint64_t candidate = consumed + cap;
+  // Monotonic non-decreasing (QUIC MAX_DATA invariant).
+  return std::max(cs.lastAdvertisedMaxDataBytes, candidate);
 }
 
-uint32_t Rudp::computePorosity(const ChannelState& cs) const {
-  // Bit i set means msg_id (solidAck + 1 + i) has been received and is
-  // sitting in the reorder buffer. Window covers solidAck+1..solidAck+32.
-  uint32_t porosity = 0;
-  if (cs.reorderBuf.empty())
-    return 0;
-  // std::map is ordered, so we can iterate from the lower bound.
-  auto begin = cs.reorderBuf.upper_bound(cs.solidAck);
-  for (auto it = begin; it != cs.reorderBuf.end(); ++it) {
-    const uint32_t id = it->first;
-    if (id <= cs.solidAck)
-      continue; // shouldn't happen
-    const uint32_t offset = id - cs.solidAck - 1;
-    if (offset >= 32)
-      break; // out of window
-    porosity |= (uint32_t{1} << offset);
-  }
-  return porosity;
+uint32_t Rudp::computeLocalMaxMsgId(const ChannelState& cs) const {
+  const uint64_t cap = static_cast<uint64_t>(
+    std::min<size_t>(config_.maxReorderMessagesPerChannel,
+                     std::numeric_limits<uint16_t>::max()));
+  const uint64_t candidate = static_cast<uint64_t>(cs.solidAck) + cap;
+  const uint32_t clamped = static_cast<uint32_t>(
+    std::min<uint64_t>(candidate, std::numeric_limits<uint32_t>::max()));
+  return std::max(cs.lastAdvertisedMaxMsgId, clamped);
 }
 
-bool Rudp::channelHasSomethingToSay(const ChannelState& cs) const {
-  if (!cs.sendBuf.empty())
-    return true;
-  if (!cs.pendingUnreliable.empty())
-    return true;
-  if (!cs.hasSentAnything) {
-    // First-ever flush of an established channel: send our initial ack info.
+void Rudp::maybeEmitWindowUpdate(const SockAddr& peer, uint32_t channel_id,
+                                 ChannelState& cs) {
+  const uint64_t newMax = computeLocalMaxDataBytes(cs);
+  if (newMax <= cs.lastAdvertisedMaxDataBytes)
+    return;
+
+  const uint64_t gain = newMax - cs.lastAdvertisedMaxDataBytes;
+  const uint64_t cap = static_cast<uint64_t>(cs.rxWindowCapacityBytes);
+  // Trigger a proactive window update when free space grew meaningfully
+  // (>= 25% of capacity or >= 16 MSS), or when the old advertised window was
+  // nearly closed relative to rxBytesDelivered.
+  const uint64_t prevAvail =
+    (cs.lastAdvertisedMaxDataBytes > cs.rxBytesDelivered)
+      ? (cs.lastAdvertisedMaxDataBytes - cs.rxBytesDelivered)
+      : 0;
+  const uint64_t threshold = std::min<uint64_t>(cap / 4, 16 * MAX_MESSAGE_SIZE);
+  const bool wasConstrained = (prevAvail < 2 * MAX_MESSAGE_SIZE);
+
+  if (wasConstrained || gain >= std::max<uint64_t>(threshold, MAX_MESSAGE_SIZE)) {
+    cs.windowUpdatePending = true;
+    cs.ackPending = true;
+    cs.ackDeadlineUs = currentTimeUs_;
+    if (dispatchDepth_ == 0) {
+      emitOnePacket(peer, channel_id, cs, /*ackOnly=*/true, /*isProbe=*/false);
+    }
+    foldChannelDeadline(cs);
+  }
+}
+
+uint64_t Rudp::computeLossDelayUs(const ChannelState& cs) const {
+  const uint64_t maxRtt = std::max(cs.latestRttUs, cs.srttUs);
+  // 9/8 * max(latest_rtt, smoothed_rtt), floored at kGranularity (1 ms).
+  const uint64_t delay = (maxRtt * 9 + 7) / 8;
+  return std::max(delay, TIMER_GRANULARITY_US);
+}
+
+uint64_t Rudp::computePtoDurationUs(const ChannelState& cs) const {
+  const uint64_t pto =
+    cs.srttUs + std::max(4 * cs.rttvarUs, TIMER_GRANULARITY_US) +
+    maxAckDelayUs_;
+  return std::min(pto, MAX_PTO_US);
+}
+
+uint64_t Rudp::channelLossOrPtoDeadlineUs(const ChannelState& cs) const {
+  if (cs.handshakeState != HandshakeState::ESTABLISHED)
+    return NO_DEADLINE;
+  if (cs.lossTimeUs != 0)
+    return cs.lossTimeUs;
+  if (cs.ackElicitingInFlight == 0)
+    return NO_DEADLINE;
+  const uint32_t shift = std::min<uint32_t>(cs.ptoCount, 6);
+  const uint64_t pto = std::min(computePtoDurationUs(cs) << shift, MAX_PTO_US);
+  return cs.lastAckElicitingSentUs + pto;
+}
+
+bool Rudp::isFlowControlBlocked(const ChannelState& cs) const {
+  auto it = cs.sendBuf.lower_bound(cs.nextUnsentSeq);
+  if (it == cs.sendBuf.end())
+    return false;
+  return (it->second.endByteOffset > cs.peerMaxDataBytes) ||
+         (it->first > cs.peerMaxMsgId);
+}
+
+void Rudp::updateZwpTimer(ChannelState& cs) {
+  if (cs.handshakeState != HandshakeState::ESTABLISHED) {
+    cs.zwpDeadlineUs = 0;
+    cs.zwpCount = 0;
+    return;
+  }
+  // Only arm ZWP when we have unsent data blocked by peer rwnd, nothing to
+  // retransmit, and nothing ack-eliciting currently in flight (otherwise
+  // in-flight ACKs / PTO will bring back fresh window updates).
+  if (cs.retransmitQueue.empty() && cs.ackElicitingInFlight == 0 &&
+      isFlowControlBlocked(cs)) {
+    if (cs.zwpDeadlineUs == 0) {
+      const uint64_t base =
+        std::clamp(cs.hasRttSample ? std::max(2 * cs.srttUs, ZWP_MIN_US)
+                                   : ZWP_MIN_US,
+                   ZWP_MIN_US, ZWP_MAX_US);
+      const uint32_t shift = std::min<uint32_t>(cs.zwpCount, 4);
+      const uint64_t delay = std::min(base << shift, ZWP_MAX_US);
+      cs.zwpDeadlineUs = currentTimeUs_ + delay;
+    }
+  } else {
+    cs.zwpDeadlineUs = 0;
+    cs.zwpCount = 0;
+  }
+}
+
+uint64_t Rudp::channelNextDeadlineUs(const ChannelState& cs) const {
+  uint64_t d = NO_DEADLINE;
+  switch (cs.handshakeState) {
+  case HandshakeState::IDLE:
+    break;
+  case HandshakeState::OPEN_SENT:
+    if (!cs.hasFirstHandshakeSent) {
+      d = std::min(d, currentTimeUs_);
+    } else {
+      d = std::min(d, cs.lastHandshakeAttemptUs + handshakeRetryUs_);
+    }
+    break;
+  case HandshakeState::ACCEPT_SENT:
+    break;
+  case HandshakeState::CLOSED:
+    d = std::min(d, currentTimeUs_);
+    break;
+  case HandshakeState::ESTABLISHED: {
+    const uint64_t lossPto = channelLossOrPtoDeadlineUs(cs);
+    d = std::min(d, lossPto);
+    if (cs.ackPending) {
+      d = std::min(d, cs.ackDeadlineUs);
+    }
+    if (cs.zwpDeadlineUs != 0) {
+      d = std::min(d, cs.zwpDeadlineUs);
+    }
+    if (cs.closeOnDrain) {
+      if (cs.sendBuf.empty() && cs.pendingUnreliable.empty()) {
+        d = std::min(d, currentTimeUs_);
+      } else {
+        d = std::min(d, cs.closeOnDrainDeadlineUs);
+      }
+    }
+    // If we have sendable data waiting solely on pacing or bucket refill,
+    // pull the deadline to the exact ready timestamp.
+    const bool hasDataToSend =
+      !cs.retransmitQueue.empty() ||
+      (!cs.pendingUnreliable.empty()) ||
+      ([&]() {
+        auto it = cs.sendBuf.lower_bound(cs.nextUnsentSeq);
+        return it != cs.sendBuf.end() &&
+               it->second.endByteOffset <= cs.peerMaxDataBytes &&
+               it->first <= cs.peerMaxMsgId;
+      })();
+    if (hasDataToSend) {
+      const bool cwndAllows =
+        (cs.bytesInFlight < cs.cwnd) ||
+        (cs.inRecovery && cs.prrSndBudget > 0) ||
+        (cs.bytesInFlight == 0);
+      if (cwndAllows) {
+        uint64_t sendReady = currentTimeUs_;
+        if (cs.nextPacingTimeUs > sendReady) {
+          sendReady = cs.nextPacingTimeUs;
+        }
+        if (cs.bucketEnabled && cs.bucketExhausted && cs.bucketRateBps > 0) {
+          // Wait until at least 1 byte of token refills.
+          const uint64_t waitUs =
+            (TOKEN_SCALE + cs.bucketRateBps - 1) / cs.bucketRateBps;
+          sendReady = std::max(sendReady, cs.bucketLastRefillUs + waitUs);
+        }
+        d = std::min(d, sendReady);
+      }
+    }
+    break;
+  }
+  }
+  return d;
+}
+
+void Rudp::updateRtt(ChannelState& cs, uint64_t latestRttUs,
+                     uint64_t ackDelayUs) {
+  cs.latestRttUs = latestRttUs;
+  if (!cs.hasRttSample) {
+    cs.minRttUs = latestRttUs;
+    cs.srttUs = latestRttUs;
+    cs.rttvarUs = latestRttUs / 2;
+    cs.hasRttSample = true;
+    return;
+  }
+  if (latestRttUs < cs.minRttUs) {
+    cs.minRttUs = latestRttUs;
+  }
+  const uint64_t clampedDelay = std::min(ackDelayUs, maxAckDelayUs_);
+  uint64_t adjustedRtt = latestRttUs;
+  if (latestRttUs >= cs.minRttUs + clampedDelay) {
+    adjustedRtt = latestRttUs - clampedDelay;
+  }
+  const uint64_t diff = (cs.srttUs > adjustedRtt) ? (cs.srttUs - adjustedRtt)
+                                                  : (adjustedRtt - cs.srttUs);
+  cs.rttvarUs = (3 * cs.rttvarUs + diff) / 4;
+  cs.srttUs = (7 * cs.srttUs + adjustedRtt) / 8;
+
+  // RFC 9406 HyStart++ sustained queueing-delay exit during Slow Start.
+  // Require HYSTART_MIN_RTT_SAMPLES (8) consecutive ACKs with queueing delay
+  // >= clamp(minRtt/8, 4ms, 16ms) so single-packet jitter never false-triggers
+  // while genuine bottleneck queue buildup is caught mid-round before tail-drop.
+  if (!cs.inRecovery && cs.cwnd < cs.ssthresh && adjustedRtt > 0 &&
+      cs.minRttUs > 0 && cs.cwnd >= HYSTART_MIN_CWND) {
+    const uint64_t thresh = std::clamp(
+      cs.minRttUs / 8, HYSTART_MIN_RTT_THRESH_US, HYSTART_MAX_RTT_THRESH_US);
+    if (adjustedRtt >= cs.minRttUs + thresh) {
+      ++cs.hystartElevatedSamples;
+      if (!cs.hystartInCss &&
+          cs.hystartElevatedSamples >= HYSTART_MIN_RTT_SAMPLES) {
+        if (adjustedRtt >= cs.minRttUs + 2 * thresh) {
+          // Deep queue already forming: hand off directly to CUBIC CA.
+          cs.ssthresh = cs.cwnd;
+          cs.cubicWMax = static_cast<double>(cs.cwnd);
+          cs.cubicWLastMax = cs.cubicWMax;
+          cs.cubicEpochStartUs = 0;
+          cs.hystartElevatedSamples = 0;
+          LOGTRACE << "HyStart++ direct SS exit -> CA" << VAR(cs.cwnd)
+                   << VAR(cs.minRttUs) << VAR(adjustedRtt);
+        } else {
+          cs.hystartInCss = true;
+          cs.hystartCssBaselineMinRtt = adjustedRtt;
+          cs.hystartCssRounds = 0;
+          cs.hystartWindowEnd = (cs.nextPktNum > 1) ? (cs.nextPktNum - 1) : 0;
+          LOGTRACE << "HyStart++ entered CSS" << VAR(cs.cwnd)
+                   << VAR(cs.minRttUs) << VAR(adjustedRtt);
+        }
+      }
+    } else {
+      cs.hystartElevatedSamples = 0;
+      if (cs.hystartInCss && adjustedRtt < cs.hystartCssBaselineMinRtt) {
+        // Queue drained back down: transient delay, resume Slow Start.
+        cs.hystartInCss = false;
+        cs.hystartCssRounds = 0;
+      }
+    }
+  }
+}
+
+void Rudp::onCongestionEvent(ChannelState& cs, uint32_t largestLostPkt,
+                             uint64_t newlyLostBytes,
+                             bool persistentCongestion) {
+  if (!persistentCongestion && cs.inRecovery &&
+      largestLostPkt <= cs.recoveryEndPktNum) {
+    return;
+  }
+
+  cs.inRecovery = true;
+  cs.recoveryEndPktNum = (cs.nextPktNum > 1) ? (cs.nextPktNum - 1) : 0;
+  cs.cubicEpochStartUs = 0;
+  cs.cwndCarry = 0.0;
+  cs.hystartInCss = false;
+  cs.hystartCssRounds = 0;
+  cs.hystartElevatedSamples = 0;
+
+  // RFC 9438 §4.7 Fast Convergence.
+  const double curCwnd = static_cast<double>(cs.cwnd);
+  if (curCwnd < cs.cubicWLastMax) {
+    cs.cubicWLastMax = curCwnd;
+    cs.cubicWMax = curCwnd * CUBIC_FAST_CONVERGENCE_FACTOR;
+  } else {
+    cs.cubicWLastMax = curCwnd;
+    cs.cubicWMax = curCwnd;
+  }
+
+  cs.ssthresh = std::max<uint64_t>(
+    MIN_CWND, static_cast<uint64_t>(curCwnd * CUBIC_BETA));
+  cs.cwnd = cs.ssthresh;
+
+  // RFC 6937 PRR initialization: allow 1 immediate fast-retransmit packet on
+  // loss detection, then pace out proportional to ssthresh / prrRecoverFs.
+  cs.prrDelivered = 0;
+  cs.prrOut = 0;
+  cs.prrRecoverFs = std::max<uint64_t>(cs.bytesInFlight + newlyLostBytes, MSS);
+  cs.prrSndBudget = MSS;
+
+  if (persistentCongestion) {
+    cs.cwnd = MIN_CWND;
+    cs.inRecovery = false;
+    cs.cubicEpochStartUs = 0;
+    cs.prrSndBudget = 0;
+  }
+
+  LOGTRACE << "congestion event" << VAR(largestLostPkt) << VAR(cs.cwnd)
+           << VAR(cs.ssthresh) << VAR(persistentCongestion);
+}
+
+void Rudp::onPacketAckedCc(ChannelState& cs, uint32_t pktNum,
+                           uint32_t ackedBytes, bool appLimited) {
+  if (ackedBytes == 0)
+    return;
+
+  if (cs.inRecovery) {
+    if (pktNum > cs.recoveryEndPktNum) {
+      cs.inRecovery = false;
+      cs.prrSndBudget = 0;
+    } else {
+      return; // Do not grow cwnd during recovery.
+    }
+  }
+
+  if (appLimited) {
+    // RFC 9438 §5.8: idle/app-limited periods must not advance CUBIC's epoch
+    // time `t` past K.
+    cs.cubicEpochStartUs = 0;
+    return;
+  }
+
+  // Slow Start (cwnd < ssthresh), with RFC 9406 HyStart++ CSS growth cap.
+  if (cs.cwnd < cs.ssthresh) {
+    const uint64_t inc =
+      cs.hystartInCss
+        ? std::max<uint64_t>(1, ackedBytes / HYSTART_CSS_GROWTH_DIVISOR)
+        : static_cast<uint64_t>(ackedBytes);
+    cs.cwnd = std::min<uint64_t>(MAX_CWND, cs.cwnd + inc);
+    return;
+  }
+
+  // Congestion Avoidance: TCP CUBIC (RFC 9438 §4.2–4.5).
+  if (cs.cubicEpochStartUs == 0) {
+    cs.cubicEpochStartUs = currentTimeUs_;
+    cs.cubicWEst = static_cast<double>(cs.cwnd);
+    if (static_cast<double>(cs.cwnd) < cs.cubicWMax) {
+      const double diffBytes = cs.cubicWMax - static_cast<double>(cs.cwnd);
+      cs.cubicK = std::cbrt(diffBytes / (CUBIC_C * static_cast<double>(MSS)));
+    } else {
+      cs.cubicK = 0.0;
+      cs.cubicWMax = static_cast<double>(cs.cwnd);
+    }
+  }
+
+  const double t =
+    (currentTimeUs_ > cs.cubicEpochStartUs)
+      ? static_cast<double>(currentTimeUs_ - cs.cubicEpochStartUs) / 1e6
+      : 0.0;
+  const uint64_t rttForCubic =
+    (cs.minRttUs > 0) ? cs.minRttUs : std::max(cs.srttUs, TIMER_GRANULARITY_US);
+  const double rttSec = static_cast<double>(rttForCubic) / 1e6;
+
+  // W_cubic(t + RTT) in bytes.
+  const double dtK = (t + rttSec) - cs.cubicK;
+  const double wCubicNext =
+    static_cast<double>(MSS) * (CUBIC_C * dtK * dtK * dtK) + cs.cubicWMax;
+
+  // TCP-friendly region W_est (RFC 9438 §4.3).
+  cs.cubicWEst +=
+    CUBIC_ALPHA_AIMD * static_cast<double>(ackedBytes) *
+    (static_cast<double>(MSS) / static_cast<double>(std::max<uint64_t>(cs.cwnd, MSS)));
+
+  const double target = std::max(wCubicNext, cs.cubicWEst);
+  const double curCwnd = static_cast<double>(cs.cwnd);
+  if (target > curCwnd) {
+    double delta = (target - curCwnd) *
+                   (static_cast<double>(ackedBytes) / curCwnd);
+    // RFC 9438 §4.5 safety cap: never grow faster than 1.5x per RTT in CA.
+    const double maxDelta = static_cast<double>(ackedBytes) * 0.5;
+    if (delta > maxDelta)
+      delta = maxDelta;
+    cs.cwndCarry += delta;
+    if (cs.cwndCarry >= 1.0) {
+      const auto whole = static_cast<uint64_t>(cs.cwndCarry);
+      cs.cwndCarry -= static_cast<double>(whole);
+      cs.cwnd = std::min<uint64_t>(MAX_CWND, cs.cwnd + whole);
+    }
+  }
+}
+
+bool Rudp::detectLostPackets(ChannelState& cs) {
+  if (!cs.hasLargestAcked || cs.sentPackets.empty()) {
+    cs.lossTimeUs = 0;
+    return false;
+  }
+
+  const uint64_t lossDelay = computeLossDelayUs(cs);
+  uint64_t earliestLossTime = NO_DEADLINE;
+  bool anyInFlightLost = false;
+  uint32_t largestLostPkt = 0;
+  uint64_t firstLostTimeUs = NO_DEADLINE;
+  uint64_t lastLostTimeUs = 0;
+  uint64_t totalNewlyLostBytes = 0;
+
+  for (auto it = cs.sentPackets.begin(); it != cs.sentPackets.end();) {
+    const uint32_t pktNum = it->first;
+    if (pktNum > cs.largestAckedPkt)
+      break;
+
+    const SentPacket& pkt = it->second;
+    const bool pktThreshLost =
+      (cs.largestAckedPkt >= pktNum) &&
+      (cs.largestAckedPkt - pktNum >= PACKET_THRESHOLD);
+    const bool timeThreshLost = (currentTimeUs_ >= pkt.sentTimeUs + lossDelay);
+
+    if (pktThreshLost || timeThreshLost) {
+      if (pkt.inFlight) {
+        anyInFlightLost = true;
+        largestLostPkt = std::max(largestLostPkt, pktNum);
+        firstLostTimeUs = std::min(firstLostTimeUs, pkt.sentTimeUs);
+        lastLostTimeUs = std::max(lastLostTimeUs, pkt.sentTimeUs);
+        totalNewlyLostBytes += pkt.wireBytes;
+        cs.bytesInFlight = (cs.bytesInFlight > pkt.wireBytes)
+                             ? (cs.bytesInFlight - pkt.wireBytes)
+                             : 0;
+      }
+      if (pkt.ackEliciting && cs.ackElicitingInFlight > 0) {
+        --cs.ackElicitingInFlight;
+      }
+      ++cs.packetsLost;
+
+      for (uint32_t mid : pkt.msgIds) {
+        auto sit = cs.sendBuf.find(mid);
+        if (sit != cs.sendBuf.end()) {
+          if (sit->second.inFlightCount > 0) {
+            --sit->second.inFlightCount;
+          }
+          if (sit->second.inFlightCount == 0) {
+            sit->second.state = MsgState::LOST;
+            cs.retransmitQueue.insert(mid);
+          }
+        }
+      }
+      it = cs.sentPackets.erase(it);
+    } else {
+      earliestLossTime = std::min(earliestLossTime, pkt.sentTimeUs + lossDelay);
+      ++it;
+    }
+  }
+
+  cs.lossTimeUs = (earliestLossTime == NO_DEADLINE) ? 0 : earliestLossTime;
+
+  if (anyInFlightLost) {
+    bool persistent = false;
+    if (cs.hasRttSample && lastLostTimeUs > firstLostTimeUs) {
+      const uint64_t persistDur =
+        3 * (cs.srttUs + std::max(4 * cs.rttvarUs, TIMER_GRANULARITY_US) +
+             maxAckDelayUs_);
+      if (lastLostTimeUs - firstLostTimeUs >= persistDur) {
+        persistent = true;
+      }
+    }
+    onCongestionEvent(cs, largestLostPkt, totalNewlyLostBytes, persistent);
     return true;
   }
-  if (cs.solidAck != cs.lastSentSolidAck)
-    return true;
-  if (computePorosity(cs) != cs.lastSentPorosity)
-    return true;
   return false;
+}
+
+void Rudp::onLossOrPtoTimer(const SockAddr& peer, uint32_t channel_id,
+                            ChannelState& cs) {
+  if (cs.handshakeState != HandshakeState::ESTABLISHED)
+    return;
+
+  if (cs.lossTimeUs != 0 && currentTimeUs_ >= cs.lossTimeUs) {
+    detectLostPackets(cs);
+    return;
+  }
+
+  const uint64_t deadline = channelLossOrPtoDeadlineUs(cs);
+  if (deadline != NO_DEADLINE && currentTimeUs_ >= deadline) {
+    // Respect operator token bucket if configured and still exhausted.
+    refillChannelBucket(cs);
+    if (cs.bucketEnabled && cs.bucketExhausted) {
+      return;
+    }
+    ++cs.ptoCount;
+    ++cs.totalPtoCount;
+    LOGTRACE << "PTO fired" << VAR(channel_id) << VAR(cs.ptoCount)
+             << VAR(cs.bytesInFlight);
+    // Emit a single probe packet (bypasses cwnd & pacer per RFC 9002 §6.2.4).
+    emitOnePacket(peer, channel_id, cs, /*ackOnly=*/false, /*isProbe=*/true);
+  }
+}
+
+void Rudp::chargePacer(ChannelState& cs, size_t wireBytes) {
+  // No artificial pacing delay in synthetic zero-RTT tests (srttUs == 0 after
+  // RTT measurement) or before the first RTT sample (allow IW10 burst).
+  if (!cs.hasRttSample || cs.srttUs == 0) {
+    cs.nextPacingTimeUs = currentTimeUs_;
+    return;
+  }
+  // Pacing gain: 2.0 in full Slow Start so cwnd can double smoothly,
+  // 1.25 in Conservative Slow Start (CSS) and Congestion Avoidance.
+  const bool inFullSlowStart =
+    (!cs.inRecovery && cs.cwnd < cs.ssthresh && !cs.hystartInCss);
+  const uint64_t gainNum = inFullSlowStart ? 200 : 125; // / 100
+  const uint64_t effectiveRtt = std::max(cs.srttUs, TIMER_GRANULARITY_US);
+
+  // intervalUs = wireBytes * effectiveRtt * 100 / (cwnd * gainNum)
+  const double intervalD =
+    (static_cast<double>(wireBytes) * static_cast<double>(effectiveRtt) *
+     100.0) /
+    (static_cast<double>(std::max<uint64_t>(cs.cwnd, MSS)) *
+     static_cast<double>(gainNum));
+  const uint64_t intervalUs =
+    std::max<uint64_t>(1ULL, static_cast<uint64_t>(intervalD));
+
+  // Allow micro-bursts of up to min(10 packets, 1/4 RTT) to amortize timer jitter.
+  const uint64_t burstUs =
+    std::max<uint64_t>(TIMER_GRANULARITY_US,
+                       std::min<uint64_t>(10 * intervalUs, effectiveRtt / 4));
+  const uint64_t earliest =
+    (currentTimeUs_ > burstUs) ? (currentTimeUs_ - burstUs) : 0;
+  cs.nextPacingTimeUs = std::max(cs.nextPacingTimeUs, earliest) + intervalUs;
 }
 
 // ===========================================================================
@@ -810,10 +1198,6 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
              << VAR(MAX_MESSAGE_SIZE);
     return false;
   }
-  // push() does NOT create channels. The caller must have registered
-  // the channel first (registerChannel for outbound; onAccept-true on
-  // the inbound side). This guarantees every channel always has a
-  // handler — no events get dispatched into the void.
   ChannelState* cs = findChannel(peer, channel_id);
   if (!cs) {
     LOGDEBUG << "push reject: channel not registered" << SVAR(peer)
@@ -824,44 +1208,32 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
   cs->lastActivityUs = currentTimeUs_;
 
   if (!reliable) {
-    // Overwrite slot. Latest wins.
     cs->pendingUnreliable.assign(msg.begin(), msg.end());
+    foldChannelDeadline(*cs);
     return true;
   }
 
-  // Reliable path. If not yet established, queue for after handshake;
-  // otherwise allocate a msg_id and put it in sendBuf.
   if (cs->handshakeState != HandshakeState::ESTABLISHED) {
-    // Cap preEstablishedQueue at the same ceiling as sendBuf. This
-    // guarantees promoteToEstablished can drain the whole queue into
-    // sendBuf at handshake completion with zero overflow — otherwise
-    // the drain's `break` on cap would silently drop bytes, which is
-    // indistinguishable to the caller from success. A caller that
-    // hits this cap gets a clean `false` return and is expected to
-    // defer the write via the same back-pressure path that handles
-    // an established-but-full sendBuf.
     if (cs->preEstablishedQueue.size() >=
         config_.maxReorderMessagesPerChannel) {
       LOGDEBUG << "push reject: preEstablished queue full"
                << VAR(cs->preEstablishedQueue.size());
       return false;
     }
+    cs->preEstablishedBytes += msg.size();
     cs->preEstablishedQueue.push_back(msg);
     if (cs->handshakeState == HandshakeState::IDLE) {
-      // Initiate the handshake: pick our nonce, stamp the time, mark
-      // OPEN_SENT. The actual emit happens in the next flush().
       cs->weInitiated = true;
       cs->nonceLocal = rng_.next();
       cs->handshakeState = HandshakeState::OPEN_SENT;
       cs->handshakeRetries = 0;
       cs->lastHandshakeAttemptUs = currentTimeUs_;
+      cs->hasFirstHandshakeSent = false;
     }
+    foldChannelDeadline(*cs);
     return true;
   }
 
-  // Close before nextSeq reaches the wrap ceiling; reject this write.
-  // push() may run inside onWritable, so closeChannel may defer. Do not
-  // touch cs afterwards.
   if (cs->nextSeq >= SEQNO_CLOSE_THRESHOLD) {
     LOGDEBUG << "push reject: seqno near limit" << SVAR(peer)
              << VAR(channel_id);
@@ -869,9 +1241,6 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
     return false;
   }
 
-  // Already established: assign a msg_id and enqueue.
-  // Soft cap: keep send buffer below the per-channel reorder cap so a
-  // pathological sender doesn't run away. Same numeric ceiling for now.
   if (cs->sendBuf.size() >= config_.maxReorderMessagesPerChannel) {
     LOGDEBUG << "push reject: send buffer full" << VAR(cs->sendBuf.size());
     return false;
@@ -880,115 +1249,141 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
     cs->ackWaitSinceUs = currentTimeUs_;
   }
   const uint32_t id = cs->nextSeq++;
-  cs->sendBuf[id] = msg;
+  cs->nextDataByteOffset += msg.size();
+  OutboundMessage om;
+  om.payload = msg;
+  om.endByteOffset = cs->nextDataByteOffset;
+  om.state = MsgState::UNSENT;
+  om.inFlightCount = 0;
+  cs->sendBufBytes += msg.size();
+  cs->sendBuf.emplace(id, std::move(om));
+  updateZwpTimer(*cs);
+  foldChannelDeadline(*cs);
   return true;
 }
 
 // ===========================================================================
-// Application interface — flush
+// Application interface — flush & tick & scheduling
 // ===========================================================================
+
+void Rudp::initClockIfNeeded(uint64_t now_us) {
+  if (!clockInitialized_) {
+    clockInitialized_ = true;
+    heartbeatDeadlineUs_ = now_us + baseTickIntervalUs_;
+    nextDeadlineUs_ = heartbeatDeadlineUs_;
+  }
+}
+
+void Rudp::foldChannelDeadline(const ChannelState& cs) {
+  if (!clockInitialized_)
+    return;
+  const uint64_t d = channelNextDeadlineUs(cs);
+  if (d < nextDeadlineUs_) {
+    nextDeadlineUs_ = d;
+  }
+}
+
+void Rudp::recomputeNextDeadline(uint64_t now_us) {
+  initClockIfNeeded(now_us);
+  if (baseTickIntervalUs_ == 0) {
+    nextDeadlineUs_ = now_us;
+    return;
+  }
+  if (now_us >= heartbeatDeadlineUs_) {
+    heartbeatDeadlineUs_ = now_us + baseTickIntervalUs_;
+  }
+  uint64_t d = heartbeatDeadlineUs_;
+  for (const auto& [_, peerState] : peers_) {
+    for (const auto& [__, cs] : peerState.channels) {
+      d = std::min(d, channelNextDeadlineUs(cs));
+    }
+  }
+  nextDeadlineUs_ = d;
+}
+
+void Rudp::reapClosedChannelIfNeeded(const SockAddr& peer,
+                                     uint32_t channel_id) {
+  if (dispatchDepth_ > 0)
+    return;
+  auto pit = peers_.find(peer);
+  if (pit == peers_.end())
+    return;
+  auto cit = pit->second.channels.find(channel_id);
+  if (cit == pit->second.channels.end())
+    return;
+  if (cit->second.handshakeState != HandshakeState::CLOSED)
+    return;
+  const CloseReason reason = cit->second.closeReason;
+  destroyChannel(peer, channel_id, cit->second, reason);
+  pit->second.channels.erase(cit);
+  if (pit->second.channels.empty()) {
+    peers_.erase(pit);
+  }
+}
+
+bool Rudp::checkChannelDrainClose(const SockAddr& peer, uint32_t channel_id,
+                                  ChannelState& cs, uint64_t now_us) {
+  if (!cs.closeOnDrain || cs.handshakeState == HandshakeState::CLOSED)
+    return false;
+  const bool drained = cs.sendBuf.empty() && cs.pendingUnreliable.empty();
+  const bool timedOut = (now_us >= cs.closeOnDrainDeadlineUs);
+  if (!drained && !timedOut)
+    return false;
+
+  if (cs.handshakeState == HandshakeState::ESTABLISHED) {
+    emitHandshakeClose(peer, channel_id, cs);
+  }
+  cs.handshakeState = HandshakeState::CLOSED;
+  cs.closeReason = cs.closeOnDrainReason;
+  LOGTRACE << "closeOnDrain fired" << SVAR(peer) << VAR(channel_id)
+           << VAR(drained) << VAR(timedOut);
+  return true;
+}
 
 void Rudp::flush() {
-  // Public flush API: a manual override that fires one pulse worth of
-  // work right now, without consulting the deadline. Useful for
-  // applications that want to push a message and immediately put it on
-  // the wire without waiting for the next tick. Internally this is just
-  // doPulseWork(currentTimeUs_, 1) — one packet per channel-with-data.
-  doPulseWork(currentTimeUs_, 1);
-}
-
-// ===========================================================================
-// Pulse machinery: time as parameter, no internal timer
-//
-// RUDP knows TIME but does not own a TIMER. tick() and onPacket() are the
-// only two ways time advances. Both call runPulses() which checks the
-// deadline and fires the appropriate amount of work.
-// ===========================================================================
-
-void Rudp::initPulseDeadlineIfNeeded(uint64_t now_us) {
-  if (!pulseInitialized_) {
-    pulseInitialized_ = true;
-    // First call: arm the deadline AT now, so the first tick/onPacket
-    // fires exactly one pulse to bootstrap the protocol. Subsequent
-    // pulses follow the configured cadence.
-    nextDeadlineUs_ = now_us;
-  }
-}
-
-void Rudp::runPulses(uint64_t now_us) {
-  initPulseDeadlineIfNeeded(now_us);
-
-  // baseTickIntervalUs_ == 0 is the "no pacing" mode used by tests and
-  // by applications that want pure reactive operation: every external
-  // call fires exactly one pulse, no catch-up math, no deadline.
-  if (baseTickIntervalUs_ == 0) {
-    doPulseWork(now_us, 1);
+  if (dispatchDepth_ > 0)
     return;
+  for (auto& [peerAddr, peerState] : peers_) {
+    for (auto& [channel_id, cs] : peerState.channels) {
+      if (cs.handshakeState == HandshakeState::OPEN_SENT) {
+        if (!cs.hasFirstHandshakeSent) {
+          cs.hasFirstHandshakeSent = true;
+          cs.firstHandshakeSentUs = currentTimeUs_;
+          cs.lastHandshakeAttemptUs = currentTimeUs_;
+          emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
+        }
+      } else if (cs.handshakeState == HandshakeState::ESTABLISHED) {
+        driveChannelSend(peerAddr, channel_id, cs, MAX_PACKETS_PER_EMIT,
+                         /*ignorePacing=*/true);
+      }
+    }
   }
-
-  if (now_us < nextDeadlineUs_) {
-    // Not yet due. Cheap exit — most calls under fast external ticking
-    // (e.g. 100 Hz with 100ms cadence) take this path 99 out of 100
-    // times.
-    return;
+  if (clockInitialized_) {
+    recomputeNextDeadline(currentTimeUs_);
   }
-
-  // How many pulse intervals have elapsed since the last pulse boundary?
-  // Each elapsed interval entitles us to one packet per channel-with-data,
-  // because that's the work a single pulse would have done at the
-  // configured cadence. So a slow caller gets a burst proportional to
-  // how long they slept.
-  const uint64_t overdueUs = now_us - nextDeadlineUs_;
-  size_t intervalsBudget = (overdueUs / baseTickIntervalUs_) + 1;
-
-  // Cap to prevent runaway in case of clock jumps or a very-long-idle
-  // first call. 100 packets per channel per call is plenty for any
-  // realistic catch-up; protects against pathological inputs.
-  static constexpr size_t MAX_PULSES_PER_CALL = 100;
-  if (intervalsBudget > MAX_PULSES_PER_CALL) {
-    intervalsBudget = MAX_PULSES_PER_CALL;
-  }
-
-  doPulseWork(now_us, intervalsBudget);
-
-  // Reset the deadline to one full interval ahead of now.
-  nextDeadlineUs_ = now_us + baseTickIntervalUs_;
 }
 
-void Rudp::doPulseWork(uint64_t now_us, size_t maxPacketsPerChannel) {
-  // Never pulse from inside a handler callback: it iterates and erases
-  // peers_/channels under a dispatch loop. The outer tick()/onPacket()
-  // pulses after dispatch unwinds (depth 0).
+void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
   if (dispatchDepth_ > 0)
     return;
 
-  // 0) Advance memory integrals for every live channel up to now_us.
-  //    Done before the destroy loop so channels that are about to be
-  //    GC'd see their last-window integral go in (destroyChannel
-  //    re-runs updateMemoryIntegral, which becomes a no-op when
-  //    metricsLastUpdateUs has already been snapped to now_us).
+  // 0) Advance memory integrals up to now_us.
   for (auto& peerEntry : peers_) {
     for (auto& chEntry : peerEntry.second.channels) {
       updateMemoryIntegral(chEntry.second);
     }
   }
 
-  // 1) Handshake retries + GC of CLOSED / idle channels.
+  // 1) GC / handshake retry / drain-close sweep.
   for (auto pit = peers_.begin(); pit != peers_.end();) {
     auto& peerState = pit->second;
-
     for (auto cit = peerState.channels.begin();
          cit != peerState.channels.end();) {
       ChannelState& cs = cit->second;
       bool drop = false;
-      // dropReason starts at the channel's stamped closeReason —
-      // that's set at the moment we transition into CLOSED (e.g.
-      // reorder breach in handleChannelPacket). Idle GC and
-      // handshake exhaustion below override it with their own
-      // reason, since those paths discover the trigger here.
       CloseReason dropReason = cs.closeReason;
 
-      // Idle GC (persistent channels opt out)
+      // Idle GC (persistent channels opt out).
       if (!cs.persistent && now_us > cs.lastActivityUs &&
           (now_us - cs.lastActivityUs) >= channelInactivityUs_) {
         LOGTRACE << "GC idle channel" << SVAR(pit->first) << VAR(cit->first);
@@ -996,17 +1391,18 @@ void Rudp::doPulseWork(uint64_t now_us, size_t maxPacketsPerChannel) {
         dropReason = CloseReason::IDLE;
       }
 
-      // Unacked data and a peer silent for as long: the peer is gone.
-      if (!drop && !cs.persistent && !cs.closeOnDrain &&
-          !cs.sendBuf.empty() && now_us > cs.ackWaitSinceUs &&
+      // Unacked data with a silent peer.
+      if (!drop && !cs.persistent && !cs.closeOnDrain && !cs.sendBuf.empty() &&
+          now_us > cs.ackWaitSinceUs &&
           (now_us - cs.ackWaitSinceUs) >= channelInactivityUs_) {
         LOGTRACE << "GC silent peer" << SVAR(pit->first) << VAR(cit->first);
         drop = true;
         dropReason = CloseReason::IDLE;
       }
 
-      // Handshake retry
-      if (!drop && cs.handshakeState == HandshakeState::OPEN_SENT) {
+      // Handshake retries.
+      if (!drop && cs.handshakeState == HandshakeState::OPEN_SENT &&
+          cs.hasFirstHandshakeSent) {
         const uint64_t since = (now_us > cs.lastHandshakeAttemptUs)
                                  ? (now_us - cs.lastHandshakeAttemptUs)
                                  : 0;
@@ -1021,36 +1417,19 @@ void Rudp::doPulseWork(uint64_t now_us, size_t maxPacketsPerChannel) {
           } else {
             ++cs.handshakeRetries;
             cs.lastHandshakeAttemptUs = now_us;
+            emitHandshake(pit->first, cit->first, cs, HS_OPEN);
           }
         }
       }
 
-      // Drop CLOSED channels eagerly. The stamped closeReason on the
-      // channel (from the reorder-breach path or from handshake
-      // exhaustion above) is already in dropReason.
+      // Deferred graceful close check.
+      if (!drop && checkChannelDrainClose(pit->first, cit->first, cs, now_us)) {
+        drop = true;
+        dropReason = cs.closeReason;
+      }
+
       if (cs.handshakeState == HandshakeState::CLOSED) {
         drop = true;
-      }
-
-      // closeChannel(timeout > 0) deferred close. Fire HS_CLOSE the
-      // moment sendBuf empties (graceful) OR when the deadline
-      // elapses (RST fallback). pendingUnreliable is also drained
-      // — unreliable bytes don't retransmit but we want them to
-      // have at least one shot on the wire before we tear down.
-      if (!drop && cs.closeOnDrain) {
-        const bool drained =
-          cs.sendBuf.empty() && cs.pendingUnreliable.empty();
-        const bool timedOut = (now_us >= cs.closeOnDrainDeadlineUs);
-        if (drained || timedOut) {
-          if (cs.handshakeState == HandshakeState::ESTABLISHED) {
-            emitHandshakeClose(pit->first, cit->first, cs);
-          }
-          drop = true;
-          dropReason = cs.closeOnDrainReason;
-          LOGTRACE << "closeOnDrain fired"
-                   << SVAR(pit->first) << VAR(cit->first)
-                   << VAR(drained) << VAR(timedOut);
-        }
       }
 
       if (drop) {
@@ -1068,51 +1447,84 @@ void Rudp::doPulseWork(uint64_t now_us, size_t maxPacketsPerChannel) {
     }
   }
 
-  // 2) Walk all channels and emit packets, honoring the per-channel
-  //    burst budget.
+  // 2) Drive outbound packets, loss/PTO timers, delayed ACKs, and ZWP probes.
+  //    Note: emitHandshake / emitOnePacket can theoretically mark CLOSED on
+  //    SEQNO_EXHAUSTED, so collect or reap afterwards if needed.
+  bool anyClosedDuringSend = false;
   for (auto& [peerAddr, peerState] : peers_) {
     for (auto& [channel_id, cs] : peerState.channels) {
       switch (cs.handshakeState) {
-      case HandshakeState::IDLE:
-        // No outbound action — push() promotes IDLE to OPEN_SENT,
-        // and an inbound OPEN promotes IDLE directly to ACCEPT_SENT.
-        break;
-
       case HandshakeState::OPEN_SENT:
-        // (Re-)emit OPEN if this is the first attempt OR the GC pass
-        // just bumped the retry counter (signaled by lastHandshake ==
-        // currentTime, both of which were just set in the GC loop).
-        if (cs.handshakeRetries == 0 || cs.lastHandshakeAttemptUs == now_us) {
+        if (!cs.hasFirstHandshakeSent) {
+          cs.hasFirstHandshakeSent = true;
+          cs.firstHandshakeSentUs = now_us;
+          cs.lastHandshakeAttemptUs = now_us;
           emitHandshake(peerAddr, channel_id, cs, HS_OPEN);
         }
         break;
 
-      case HandshakeState::ACCEPT_SENT:
-        // Peer-initiated. ACCEPT was emitted inline by handleHandshake;
-        // nothing more here.
-        break;
+      case HandshakeState::ESTABLISHED: {
+        // Check RFC 9002 loss / PTO timer.
+        onLossOrPtoTimer(peerAddr, channel_id, cs);
 
-      case HandshakeState::ESTABLISHED:
-        if (channelHasSomethingToSay(cs)) {
-          emitChannel(peerAddr, channel_id, cs, maxPacketsPerChannel);
+        // Check Zero-Window Probe timer when flow-control blocked.
+        updateZwpTimer(cs);
+        if (cs.zwpDeadlineUs != 0 && now_us >= cs.zwpDeadlineUs) {
+          refillChannelBucket(cs);
+          if (!cs.bucketEnabled || !cs.bucketExhausted) {
+            ++cs.zwpCount;
+            cs.zwpDeadlineUs = 0;
+            emitOnePacket(peerAddr, channel_id, cs, /*ackOnly=*/false,
+                          /*isProbe=*/true);
+            updateZwpTimer(cs);
+          }
+        }
+
+        // Emit ready data (and piggybacked ACKs) or due delayed ACK.
+        driveChannelSend(peerAddr, channel_id, cs, MAX_PACKETS_PER_EMIT);
+
+        if (cs.handshakeState == HandshakeState::CLOSED) {
+          anyClosedDuringSend = true;
         }
         break;
+      }
 
+      case HandshakeState::IDLE:
+      case HandshakeState::ACCEPT_SENT:
       case HandshakeState::CLOSED:
-        // Will be GC'd next pulse.
         break;
       }
     }
   }
-}
 
-// ===========================================================================
-// Application interface — tick
-// ===========================================================================
+  if (anyClosedDuringSend) {
+    for (auto pit = peers_.begin(); pit != peers_.end();) {
+      auto& peerState = pit->second;
+      for (auto cit = peerState.channels.begin();
+           cit != peerState.channels.end();) {
+        if (cit->second.handshakeState == HandshakeState::CLOSED) {
+          destroyChannel(pit->first, cit->first, cit->second,
+                         cit->second.closeReason);
+          cit = peerState.channels.erase(cit);
+        } else {
+          ++cit;
+        }
+      }
+      if (peerState.channels.empty()) {
+        pit = peers_.erase(pit);
+      } else {
+        ++pit;
+      }
+    }
+  }
+
+  recomputeNextDeadline(now_us);
+}
 
 void Rudp::tick(uint64_t now_us) {
   currentTimeUs_ = now_us;
-  runPulses(now_us);
+  initClockIfNeeded(now_us);
+  runHousekeepingAndTimers(now_us);
 }
 
 // ===========================================================================
@@ -1122,16 +1534,13 @@ void Rudp::tick(uint64_t now_us) {
 void Rudp::onPacket(const SockAddr& peer, uint64_t key, const Bytes& payload,
                     uint64_t now_us) {
   currentTimeUs_ = now_us;
-  initPulseDeadlineIfNeeded(now_us);
+  initClockIfNeeded(now_us);
 
-  // Verify the routing key actually belongs to this RUDP version.
-  // (MinxStdExtensions already routed by family id; we double-check
-  // version here so a mis-routed v1 packet doesn't get parsed by v0.)
   const uint16_t meta = MinxStdExtensions::metaOf(key);
   const uint8_t version = static_cast<uint8_t>((meta >> 8) & 0xFF);
   const uint8_t subproto = static_cast<uint8_t>(meta & 0xFF);
 
-  if (version != VERSION_V0) {
+  if (version != VERSION_V1) {
     LOGDEBUG << "drop: wrong RUDP version" << VAR(version);
     return;
   }
@@ -1140,23 +1549,7 @@ void Rudp::onPacket(const SockAddr& peer, uint64_t key, const Bytes& payload,
     return;
   }
 
-  // Attribute the inbound wire bytes to the addressed channel BEFORE
-  // CRC verification, before parsing the session_token, before
-  // anything that could reject the packet. The channel_id field sits
-  // at the same body offset (bytes 0..3) for both sub-protos
-  // (HANDSHAKE and CHANNEL), so we can read it from the still-
-  // untrusted bytes without parsing the rest. Charging here closes
-  // the attack vector where an adversary deliberately corrupts
-  // packets aimed at a known channel to consume bandwidth + parsing
-  // CPU without being billed for it.
-  //
-  // Bit-flips that happen to flip channel_id to ANOTHER existing
-  // channel_id mis-attribute the bytes, which is acceptable: SOME
-  // channel is still being billed. Packets whose channel_id matches
-  // no existing channel are not billed here — those fall through to
-  // MINX's IP-level spam filter (SpamFilter), which is the correct
-  // layer for charging garbage traffic that doesn't belong to any
-  // RUDP channel.
+  // Pre-CRC bandwidth attribution to the addressed channel.
   const size_t wireBytes = payload.size() + MinxStdExtensions::KEY_SIZE;
   bool inboundCharged = false;
   uint32_t probedChannelId = 0;
@@ -1171,90 +1564,69 @@ void Rudp::onPacket(const SockAddr& peer, uint64_t key, const Bytes& payload,
     }
   }
 
-  // Verify the CRC32C trailer. Corrupted packets are dropped — but
-  // also fed to MINX's spam filter as a soft abuse signal: CRC32C is
-  // mathematically robust on a clean wire, so a peer producing
-  // recurring CRC failures is forging without bothering to compute
-  // the trailer. The bytesReceived pre-charge above already happened
-  // (so corrupt packets still bill the addressed channel for
-  // bandwidth), independent of this signal.
-  Bytes body = payload; // copy so we can truncate the trailer
-  if (!verifyAndStripCrc32cTrailer(key, body)) {
+  auto bodyOpt = verifyCrc32cTrailer(key, payload);
+  if (!bodyOpt.has_value()) {
     reportAbuse(peer, haveProbedChannelId ? probedChannelId : 0,
                 AbuseSignal::CRC_FAILURE);
     return;
   }
 
-  // Process the packet. Each handler returns a "novel" bool that used
-  // to feed a scheduleHalvedFire() deadline tweak; that tweak only
-  // shifted one pulse earlier by < base and reverted to normal
-  // cadence afterwards, so it was a sub-millisecond latency micro-
-  // optimization with no throughput effect. Removed. The bool return
-  // is kept in the handler signatures for potential future use.
   switch (subproto) {
   case SUBPROTO_HANDSHAKE:
-    (void)handleHandshakePacket(peer, body, wireBytes, inboundCharged);
+    handleHandshakePacket(peer, *bodyOpt, wireBytes, inboundCharged);
     break;
   case SUBPROTO_CHANNEL:
-    (void)handleChannelPacket(peer, body);
+    handleChannelPacket(peer, *bodyOpt);
     break;
   default:
     LOGDEBUG << "drop: unknown RUDP sub-proto" << VAR(subproto);
     break;
   }
 
-  // Run pulses if the deadline has now passed (i.e. enough time has
-  // elapsed since the last call).
-  runPulses(now_us);
+  // Event-driven post-packet work scoped ONLY to the addressed channel (O(1)
+  // in total peer count): check drain-close, reap CLOSED, ACK-clocked send,
+  // and update nextDeadlineUs_.
+  if (haveProbedChannelId && dispatchDepth_ == 0) {
+    if (ChannelState* cs = findChannel(peer, probedChannelId)) {
+      updateMemoryIntegral(*cs);
+      if (checkChannelDrainClose(peer, probedChannelId, *cs, now_us) ||
+          cs->handshakeState == HandshakeState::CLOSED) {
+        reapClosedChannelIfNeeded(peer, probedChannelId);
+      } else if (cs->handshakeState == HandshakeState::ESTABLISHED) {
+        driveChannelSend(peer, probedChannelId, *cs, MAX_PACKETS_PER_EMIT);
+        if (checkChannelDrainClose(peer, probedChannelId, *cs, now_us) ||
+            cs->handshakeState == HandshakeState::CLOSED) {
+          reapClosedChannelIfNeeded(peer, probedChannelId);
+        } else {
+          foldChannelDeadline(*cs);
+        }
+      } else {
+        foldChannelDeadline(*cs);
+      }
+    }
+  }
 }
 
 // ===========================================================================
 // Inbound HANDSHAKE
 // ===========================================================================
-//
-// HANDSHAKE packets share a 5-byte header and then vary by kind:
-//
-//   [channel_id : uint32 BE]
-//   [kind       : uint8    ]
-//
-// Kind = HS_OPEN / HS_ACCEPT (21-byte body total):
-//   [nonce            : uint64 BE]
-//   [advertised_rate  : uint32 BE]   // bytes/sec, UNLIMITED = no cap
-//   [advertised_burst : uint32 BE]   // bytes, UNLIMITED = no cap
-//
-// Kind = HS_CLOSE (13-byte body total):
-//   [session_token : uint64 BE]     // authenticates the close
-//
-// HS_CLOSE deliberately never auto-creates a channel and is dropped
-// silently unless the named channel exists, is ESTABLISHED, and the
-// session_token matches. That keeps an off-path spoofer from allocating
-// channel slots or tearing down unrelated sessions.
-// ===========================================================================
 
-void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
+void Rudp::handleHandshakePacket(const SockAddr& peer,
+                                 std::span<const uint8_t> body,
                                  size_t wireBytes, bool inboundCharged) {
-  static constexpr size_t HANDSHAKE_HEADER_SIZE = 4 + 1;
-  static constexpr size_t HANDSHAKE_OPEN_ACCEPT_BODY_SIZE =
-    HANDSHAKE_HEADER_SIZE + 8 + 4 + 4; // 21
-  static constexpr size_t HANDSHAKE_CLOSE_BODY_SIZE =
-    HANDSHAKE_HEADER_SIZE + 8; // 13
-
-  if (payload.size() < HANDSHAKE_HEADER_SIZE) {
+  if (body.size() < HANDSHAKE_HEADER_SIZE) {
     LOGDEBUG << "drop: handshake packet too short for header"
-             << VAR(payload.size());
+             << VAR(body.size());
     reportAbuse(peer, /*channel_id=*/0, AbuseSignal::TRUNCATED_PACKET);
     return;
   }
-  ConstBuffer buf(payload);
+  ConstBuffer buf(body);
   const uint32_t channel_id = buf.get<uint32_t>();
   const uint8_t kind = buf.get<uint8_t>();
 
-  // HS_CLOSE is parsed and dispatched separately because it never
-  // creates a channel (unlike HS_OPEN/HS_ACCEPT which go through
-  // getOrCreateChannel) and has its own wire shape.
   if (kind == HS_CLOSE) {
-    if (payload.size() < HANDSHAKE_CLOSE_BODY_SIZE) {
-      LOGDEBUG << "drop: HS_CLOSE packet too short" << VAR(payload.size());
+    if (body.size() < HANDSHAKE_CLOSE_BODY_SIZE) {
+      LOGDEBUG << "drop: HS_CLOSE packet too short" << VAR(body.size());
       reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
       return;
     }
@@ -1265,13 +1637,8 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
       reportAbuse(peer, channel_id, AbuseSignal::STRAY_HS_CLOSE);
       return;
     }
-    // Only ESTABLISHED channels have a mutually-known session_token.
-    // Anything else (IDLE, OPEN_SENT, ACCEPT_SENT, CLOSED) is either
-    // a race against our own closeChannel() or a stale/spoofed
-    // packet.
     if (cs->handshakeState != HandshakeState::ESTABLISHED) {
-      LOGTRACE << "drop: HS_CLOSE in non-ESTABLISHED state"
-               << VAR(channel_id)
+      LOGTRACE << "drop: HS_CLOSE in non-ESTABLISHED state" << VAR(channel_id)
                << VAR(static_cast<int>(cs->handshakeState));
       reportAbuse(peer, channel_id, AbuseSignal::STRAY_HS_CLOSE);
       return;
@@ -1279,57 +1646,50 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
     if (cs->sessionToken != session_token) {
       LOGTRACE << "drop: HS_CLOSE with mismatched session_token"
                << VAR(channel_id);
-      // Forgery aimed at tearing down an existing session. Strong
-      // signal — same severity as the CHANNEL-packet mismatch.
       reportAbuse(peer, channel_id,
                   AbuseSignal::FORGED_SESSION_TOKEN_HS_CLOSE);
       return;
     }
-    LOGTRACE << "received HS_CLOSE, tearing down channel"
-             << VAR(channel_id);
-    // bytesReceived was already charged in onPacket via the pre-CRC
-    // attribution path. The charge sits on the channel's metrics
-    // before destroyChannel fires Listener::onClosed, so an
-    // onClosed handler reading metricsFor() sees the close packet
-    // accounted for.
+    LOGTRACE << "received HS_CLOSE, tearing down channel" << VAR(channel_id);
     destroyChannel(peer, channel_id, *cs, CloseReason::PEER_CLOSED);
-    auto pit = peers_.find(peer);
-    if (pit != peers_.end()) {
-      pit->second.channels.erase(channel_id);
-      if (pit->second.channels.empty()) {
-        peers_.erase(pit);
-      }
-    }
+    eraseChannelSilent(peer, channel_id);
     return;
   }
 
-  if (payload.size() < HANDSHAKE_OPEN_ACCEPT_BODY_SIZE) {
-    LOGDEBUG << "drop: handshake packet too short" << VAR(payload.size());
+  if (body.size() < HANDSHAKE_OPEN_ACCEPT_BODY_SIZE) {
+    LOGDEBUG << "drop: handshake packet too short" << VAR(body.size());
     reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
     return;
   }
   const uint64_t nonce = buf.get<uint64_t>();
   const uint32_t peerRate = buf.get<uint32_t>();
   const uint32_t peerBurst = buf.get<uint32_t>();
+  const uint32_t peerInitMaxData = buf.get<uint32_t>();
+  const uint16_t peerInitRwndMsgs = buf.get<uint16_t>();
 
   ChannelState* cs = getOrCreateChannel(peer, channel_id);
   if (!cs)
-    return; // channel cap rejected
+    return;
   cs->lastActivityUs = currentTimeUs_;
+
+  auto applyPeerFlowInit = [&]() {
+    cs->peerMaxDataBytes =
+      (peerInitMaxData > 0)
+        ? static_cast<uint64_t>(peerInitMaxData)
+        : static_cast<uint64_t>(config_.maxReorderBytesPerChannel);
+    cs->peerMaxMsgId =
+      (peerInitRwndMsgs > 0)
+        ? static_cast<uint32_t>(peerInitRwndMsgs)
+        : static_cast<uint32_t>(config_.maxReorderMessagesPerChannel);
+  };
 
   switch (kind) {
   case HS_OPEN: {
-    // Peer wants to open this channel with their nonce as N_a.
-    // Our role is the receiver here: pick our N_b, derive token,
-    // mark ACCEPT_SENT, emit ACCEPT in the next flush.
     bool chargeOpen = !inboundCharged;
     switch (cs->handshakeState) {
     case HandshakeState::IDLE:
       break;
     case HandshakeState::CLOSED:
-      // Closed but not yet reaped: end that incarnation first. The OPEN's
-      // wire bytes were pre-charged to it; move them to the new one, before
-      // the closed observer reads the old one's final metrics.
       if (inboundCharged && cs->metrics.bytesReceived >= wireBytes)
         cs->metrics.bytesReceived -= wireBytes;
       destroyChannel(peer, channel_id, *cs, cs->closeReason);
@@ -1337,37 +1697,25 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
       chargeOpen = true;
       break;
     case HandshakeState::OPEN_SENT: {
-      // Simultaneous open: both sides sent OPEN at roughly the same
-      // time, racing. The peer's OPEN wins; we accept theirs and
-      // discard our own pending OPEN. Accept predicate does NOT
-      // fire here — the handler was already wired at registerChannel
-      // time on our side. wireBytes was already charged by onPacket.
+      // Simultaneous open: peer's OPEN wins.
       cs->weInitiated = false;
       cs->nonceRemote = nonce;
-      // Reuse our previously-generated nonce as N_b (don't waste it).
       cs->sessionToken = deriveSessionToken(cs->nonceRemote, cs->nonceLocal);
       cs->handshakeState = HandshakeState::ACCEPT_SENT;
       cs->lastHandshakeAttemptUs = currentTimeUs_;
       initChannelBucket(*cs, peerRate, peerBurst);
+      applyPeerFlowInit();
       emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
       promoteToEstablished(peer, channel_id, *cs);
       return;
     }
     case HandshakeState::ACCEPT_SENT:
     case HandshakeState::ESTABLISHED:
-      // Already accepted/established. The peer may not have received
-      // our ACCEPT — re-emit it idempotently. The session_token
-      // doesn't change. wireBytes already charged by onPacket.
       if (cs->nonceRemote == nonce) {
         emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
         return;
       }
-      // Different N_a means a fresh OPEN attempt — likely the peer
-      // restarted. The old session is dead: end it, then treat the
-      // OPEN as a new logical connection that deserves a fresh
-      // accept decision. The OPEN's wire bytes were pre-charged to
-      // the old session; move them to the new one, before the closed
-      // observer reads the old session's final metrics.
+      // Peer restarted with a new nonce.
       if (inboundCharged && cs->metrics.bytesReceived >= wireBytes)
         cs->metrics.bytesReceived -= wireBytes;
       destroyChannel(peer, channel_id, *cs, CloseReason::PEER_RESTART);
@@ -1375,10 +1723,7 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
       chargeOpen = true;
       break;
     }
-    // Listener::onAccept is predicate AND handler factory in one.
-    // Returning a non-null shared_ptr accepts and supplies the
-    // handler. Returning null rejects the inbound channel
-    // silently — no events fire, channel is erased.
+
     auto handler = listener_->onAccept(peer, channel_id);
     if (!handler) {
       LOGTRACE << "accept rejected" << VAR(channel_id);
@@ -1395,30 +1740,31 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
     cs->handshakeState = HandshakeState::ACCEPT_SENT;
     cs->lastHandshakeAttemptUs = currentTimeUs_;
     initChannelBucket(*cs, peerRate, peerBurst);
-    // Wire the handler now: rudp/peer/cid back-references are
-    // injected, handler->onOpened() fires. After this the handler
-    // can validly call rudp()->push() etc. from any subsequent
-    // event method.
+    applyPeerFlowInit();
     wireHandler(peer, channel_id, *cs, std::move(handler));
-    // Emit the ACCEPT, then ESTABLISHED.
+    if (cs->handshakeState == HandshakeState::CLOSED)
+      return;
     emitHandshake(peer, channel_id, *cs, HS_ACCEPT);
     promoteToEstablished(peer, channel_id, *cs);
     return;
   }
 
   case HS_ACCEPT: {
-    // Peer is accepting our OPEN. Their nonce is N_b. wireBytes
-    // already charged by onPacket — the channel pre-existed in
-    // OPEN_SENT (we sent the OPEN, so getOrCreateChannel didn't
-    // create it).
     if (cs->handshakeState != HandshakeState::OPEN_SENT) {
       LOGDEBUG << "drop: ACCEPT in unexpected state"
                << VAR(static_cast<int>(cs->handshakeState));
       return;
     }
+    // Unambiguous initial RTT sample when no OPEN retry occurred.
+    if (cs->hasFirstHandshakeSent && cs->handshakeRetries == 0 &&
+        currentTimeUs_ >= cs->firstHandshakeSentUs) {
+      updateRtt(*cs, currentTimeUs_ - cs->firstHandshakeSentUs,
+                /*ackDelayUs=*/0);
+    }
     cs->nonceRemote = nonce;
     cs->sessionToken = deriveSessionToken(cs->nonceLocal, cs->nonceRemote);
     initChannelBucket(*cs, peerRate, peerBurst);
+    applyPeerFlowInit();
     promoteToEstablished(peer, channel_id, *cs);
     return;
   }
@@ -1431,97 +1777,71 @@ void Rudp::handleHandshakePacket(const SockAddr& peer, const Bytes& payload,
 
 void Rudp::promoteToEstablished(const SockAddr& peer, uint32_t channel_id,
                                 ChannelState& cs) {
-  // Closed during onOpened: do not resurrect; the sweep reaps it.
   if (cs.handshakeState == HandshakeState::CLOSED)
     return;
   cs.handshakeState = HandshakeState::ESTABLISHED;
-  // Stamp the metrics open-time AND start the integral clock at the
-  // ESTABLISHED transition. The integral could have been ticking
-  // from channel creation, but per-channel billing only cares about
-  // the post-handshake lifetime — anything before is the cost of
-  // opening, not of holding open. Reset metricsLastUpdateUs to
-  // currentTimeUs_ so the first integral update advances from here.
   cs.metrics.openedAtUs = currentTimeUs_;
   cs.metricsLastUpdateUs = currentTimeUs_;
 
-  // Drain any application messages pushed before the handshake
-  // completed into the real send buffer. push() caps
-  // preEstablishedQueue at maxReorderMessagesPerChannel, so starting
-  // from an empty sendBuf we are guaranteed to fit everything — the
-  // break below is a belt-and-suspenders guard, not a real drop path.
   const bool hadPending = !cs.preEstablishedQueue.empty();
   for (auto& msg : cs.preEstablishedQueue) {
     if (cs.sendBuf.size() >= config_.maxReorderMessagesPerChannel)
       break;
     const uint32_t id = cs.nextSeq++;
-    cs.sendBuf[id] = std::move(msg);
+    cs.nextDataByteOffset += msg.size();
+    OutboundMessage om;
+    om.endByteOffset = cs.nextDataByteOffset;
+    om.payload = std::move(msg);
+    om.state = MsgState::UNSENT;
+    om.inFlightCount = 0;
+    cs.sendBufBytes += om.payload.size();
+    cs.sendBuf.emplace(id, std::move(om));
   }
   cs.preEstablishedQueue.clear();
+  cs.preEstablishedBytes = 0;
   cs.ackWaitSinceUs = currentTimeUs_;
 
-  // Single chokepoint for handler->onEstablished: every path to
-  // ESTABLISHED (fresh peer accept, self-initiated-got-ACCEPT,
-  // simultaneous open, peer restart after reset) flows through here.
   cs.handlerEstablished = true;
   if (cs.handler) {
     DepthGuard g(dispatchDepth_);
     cs.handler->onEstablished();
   }
-  // Closed during onEstablished: stop before onWritable and the
-  // closeReason reset.
   if (cs.handshakeState != HandshakeState::ESTABLISHED)
     return;
 
-  // Wake any stream that deferred a write during handshake. The
-  // onWritable callback is safe to fire even if nothing was pending;
-  // the handler is expected to be a cheap "do I have pending write?
-  // if so retry, else no-op." Fired AFTER onEstablished so the
-  // handler's "I'm ready" hook runs first.
   if (hadPending && cs.handler) {
     DepthGuard g(dispatchDepth_);
     cs.handler->onWritable();
   }
-  // Closed during onWritable: stop before the closeReason reset.
   if (cs.handshakeState != HandshakeState::ESTABLISHED)
     return;
 
-  // Reset the channel's stamped closeReason so a later destruction
-  // doesn't accidentally inherit a stale value.
   cs.closeReason = CloseReason::APPLICATION;
+  updateZwpTimer(cs);
   (void)peer;
   (void)channel_id;
 }
 
 // ===========================================================================
-// Inbound CHANNEL
-// ===========================================================================
-//
-// CHANNEL packet body (after the stdext routing key, which onPacket has
-// already consumed):
-//
-//   [channel_id    : uint32 BE]
-//   [session_token : uint64 BE]
-//   [solid_ack     : uint32 BE]
-//   [porosity      : uint32 BE]
-//   [reliable_count: uint8    ]
-//   reliable_count × [msg_id : uint32 BE][len : uint16 BE][bytes]
-//   ... opaque unreliable bytes to end of payload ...
+// Inbound CHANNEL (v1)
 // ===========================================================================
 
-void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
-  // Pre-length-check on the fixed channel header, matching minx.cpp's
-  // inbound pattern. 21 = 4 + 8 + 4 + 4 + 1.
-  static constexpr size_t CHANNEL_FIXED_HEADER = 4 + 8 + 4 + 4 + 1;
-  if (payload.size() < CHANNEL_FIXED_HEADER) {
-    LOGDEBUG << "drop: channel packet too short" << VAR(payload.size());
+void Rudp::handleChannelPacket(const SockAddr& peer,
+                               std::span<const uint8_t> body) {
+  if (body.size() < CHANNEL_FIXED_BODY_HEADER) {
+    LOGDEBUG << "drop: channel packet too short" << VAR(body.size());
     reportAbuse(peer, /*channel_id=*/0, AbuseSignal::TRUNCATED_PACKET);
     return;
   }
-  ConstBuffer buf(payload);
+
+  ConstBuffer buf(body);
   const uint32_t channel_id = buf.get<uint32_t>();
   const uint64_t session_token = buf.get<uint64_t>();
+  const uint32_t pkt_num = buf.get<uint32_t>();
+  const uint8_t flags = buf.get<uint8_t>();
+  const uint64_t peer_max_data = buf.get<uint64_t>();
+  const uint16_t peer_rwnd_msgs = buf.get<uint16_t>();
   const uint32_t solid_ack = buf.get<uint32_t>();
-  const uint32_t porosity = buf.get<uint32_t>();
   const uint8_t reliable_count = buf.get<uint8_t>();
 
   ChannelState* cs = findChannel(peer, channel_id);
@@ -1538,56 +1858,248 @@ void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
   }
   if (cs->sessionToken != session_token) {
     LOGDEBUG << "drop: session_token mismatch" << VAR(channel_id);
-    reportAbuse(peer, channel_id,
-                AbuseSignal::FORGED_SESSION_TOKEN_CHANNEL);
+    reportAbuse(peer, channel_id, AbuseSignal::FORGED_SESSION_TOKEN_CHANNEL);
     return;
+  }
+
+  // Parse optional ACK block up front (validate length before mutating state).
+  uint32_t ackLargest = 0;
+  uint64_t ackDelayUs = 0;
+  std::pair<uint32_t, uint32_t> ackRanges[MAX_ACK_RANGES];
+  uint8_t ackRangeCount = 0;
+  const bool hasAck = (flags & FLAG_HAS_ACK) != 0;
+
+  if (hasAck) {
+    if (buf.getRemainingBytesCount() < ACK_BASE_SIZE) {
+      LOGDEBUG << "drop: truncated ACK header";
+      reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
+      return;
+    }
+    ackLargest = buf.get<uint32_t>();
+    const uint16_t delayUnits = buf.get<uint16_t>();
+    ackDelayUs = static_cast<uint64_t>(delayUnits) * ACK_DELAY_UNIT_US;
+    ackRangeCount = buf.get<uint8_t>();
+    if (ackRangeCount == 0 || ackRangeCount > MAX_ACK_RANGES) {
+      LOGDEBUG << "drop: invalid ACK range count" << VAR(ackRangeCount);
+      reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
+      return;
+    }
+    const size_t needRemaining =
+      2 + static_cast<size_t>(ackRangeCount - 1) * ACK_EXTRA_RANGE_SIZE;
+    if (buf.getRemainingBytesCount() < needRemaining) {
+      LOGDEBUG << "drop: truncated ACK ranges";
+      reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
+      return;
+    }
+    const uint16_t firstLen = buf.get<uint16_t>();
+    uint32_t low = (ackLargest > firstLen) ? (ackLargest - firstLen) : 0;
+    ackRanges[0] = {low, ackLargest};
+    uint32_t cursor = low;
+    uint8_t validRanges = 1;
+    for (uint8_t i = 1; i < ackRangeCount; ++i) {
+      const uint16_t gapMinus1 = buf.get<uint16_t>();
+      const uint16_t rangeLen = buf.get<uint16_t>();
+      const uint64_t gap = static_cast<uint64_t>(gapMinus1) + 1;
+      if (static_cast<uint64_t>(cursor) < gap + 1) {
+        // Consume remaining bytes already verified above, stop recording ranges.
+        continue;
+      }
+      const uint32_t high = static_cast<uint32_t>(cursor - gap - 1);
+      const uint32_t rLow = (high > rangeLen) ? (high - rangeLen) : 0;
+      ackRanges[validRanges++] = {rLow, high};
+      cursor = rLow;
+    }
+    ackRangeCount = validRanges;
   }
 
   cs->lastActivityUs = currentTimeUs_;
   cs->ackWaitSinceUs = currentTimeUs_;
-  // bytesReceived was already charged in onPacket via the pre-CRC
-  // attribution path.
 
+  // Record incoming packet number for our outbound ACK tracker.
+  const auto [pktIsNew, pktOutOfOrderOrGap] =
+    cs->rxAck.record(pkt_num, currentTimeUs_);
+
+  // ---- 1) Update peer flow-control limits (monotonic MAX) ----
+  if (peer_max_data > cs->peerMaxDataBytes) {
+    cs->peerMaxDataBytes = peer_max_data;
+  }
+  const uint64_t peerMsgLimit =
+    static_cast<uint64_t>(solid_ack) + static_cast<uint64_t>(peer_rwnd_msgs);
+  const uint32_t peerMsgClamped = static_cast<uint32_t>(
+    std::min<uint64_t>(peerMsgLimit, std::numeric_limits<uint32_t>::max()));
+  if (peerMsgClamped > cs->peerMaxMsgId) {
+    cs->peerMaxMsgId = peerMsgClamped;
+  }
+
+  // ---- 2) Process ACK ranges (RFC 9002) & cumulative solid_ack ----
   bool ackedSomething = false;
+  const uint64_t priorInFlight = cs->bytesInFlight;
+  const bool hasQueuedData =
+    !cs->retransmitQueue.empty() ||
+    (cs->sendBuf.lower_bound(cs->nextUnsentSeq) != cs->sendBuf.end());
+  const bool appLimited = (priorInFlight < cs->cwnd / 2) && !hasQueuedData;
 
-  // ---- 1) Process the peer's ack info: drop confirmed entries ----
+  if (hasAck && ackRangeCount > 0 && !cs->sentPackets.empty()) {
+    bool largestNewlyAcked = false;
+    bool largestAckEliciting = false;
+    uint64_t largestSentTimeUs = 0;
+    uint32_t newlyAckedBytesTotal = 0;
+    uint32_t largestNewlyAckedPkt = 0;
 
-  // Cumulative ack.
+    // Collect newly acknowledged packets (to feed CC cleanly in pkt order).
+    struct AckedInfo {
+      uint32_t pktNum;
+      uint32_t wireBytes;
+    };
+    std::vector<AckedInfo> newlyAcked;
+
+    for (uint8_t i = 0; i < ackRangeCount; ++i) {
+      const uint32_t rLow = ackRanges[i].first;
+      const uint32_t rHigh = ackRanges[i].second;
+      auto it = cs->sentPackets.lower_bound(rLow);
+      while (it != cs->sentPackets.end() && it->first <= rHigh) {
+        const uint32_t pNum = it->first;
+        const SentPacket& sp = it->second;
+
+        if (pNum == ackLargest) {
+          largestNewlyAcked = true;
+          largestAckEliciting = sp.ackEliciting;
+          largestSentTimeUs = sp.sentTimeUs;
+        }
+        if (pNum > largestNewlyAckedPkt) {
+          largestNewlyAckedPkt = pNum;
+        }
+
+        if (sp.inFlight) {
+          cs->bytesInFlight = (cs->bytesInFlight > sp.wireBytes)
+                                ? (cs->bytesInFlight - sp.wireBytes)
+                                : 0;
+          newlyAckedBytesTotal += sp.wireBytes;
+          newlyAcked.push_back({pNum, sp.wireBytes});
+        }
+        if (sp.ackEliciting && cs->ackElicitingInFlight > 0) {
+          --cs->ackElicitingInFlight;
+        }
+
+        // Confirm every reliable message carried by this acknowledged packet.
+        for (uint32_t mid : sp.msgIds) {
+          auto sit = cs->sendBuf.find(mid);
+          if (sit != cs->sendBuf.end()) {
+            cs->sendBufBytes = (cs->sendBufBytes >= sit->second.payload.size())
+                                 ? (cs->sendBufBytes - sit->second.payload.size())
+                                 : 0;
+            cs->sendBuf.erase(sit);
+            cs->retransmitQueue.erase(mid);
+            ackedSomething = true;
+          }
+        }
+        it = cs->sentPackets.erase(it);
+      }
+    }
+
+    if (!cs->hasLargestAcked || ackLargest > cs->largestAckedPkt) {
+      cs->largestAckedPkt = ackLargest;
+      cs->hasLargestAcked = true;
+    }
+
+    if (!newlyAcked.empty()) {
+      cs->ptoCount = 0;
+    }
+
+    // Advance HyStart++ CSS round counter when a full flight has been ACKed.
+    if (!cs->inRecovery && cs->cwnd < cs->ssthresh && cs->hystartInCss &&
+        largestNewlyAckedPkt > cs->hystartWindowEnd) {
+      cs->hystartWindowEnd = (cs->nextPktNum > 1) ? (cs->nextPktNum - 1) : 0;
+      ++cs->hystartCssRounds;
+      if (cs->hystartCssRounds >= HYSTART_CSS_ROUNDS) {
+        cs->ssthresh = cs->cwnd;
+        cs->hystartInCss = false;
+        cs->hystartCssRounds = 0;
+        cs->cubicWMax = static_cast<double>(cs->cwnd);
+        cs->cubicWLastMax = cs->cubicWMax;
+        cs->cubicEpochStartUs = 0;
+        LOGTRACE << "HyStart++ exited CSS -> CA" << VAR(cs->cwnd);
+      }
+    }
+
+    // RTT update per RFC 9002 §5.3.
+    if (largestNewlyAcked && largestAckEliciting &&
+        currentTimeUs_ >= largestSentTimeUs) {
+      updateRtt(*cs, currentTimeUs_ - largestSentTimeUs, ackDelayUs);
+    }
+
+    // Detect losses before updating CC/PRR so loss reaction happens promptly.
+    detectLostPackets(*cs);
+
+    // Update PRR if still in recovery, or exit recovery / grow cwnd.
+    if (newlyAckedBytesTotal > 0) {
+      if (cs->inRecovery) {
+        if (largestNewlyAckedPkt > cs->recoveryEndPktNum) {
+          cs->inRecovery = false;
+          cs->prrSndBudget = 0;
+        } else {
+          cs->prrDelivered += newlyAckedBytesTotal;
+          if (cs->bytesInFlight > cs->ssthresh) {
+            const uint64_t denom = std::max<uint64_t>(cs->prrRecoverFs, MSS);
+            const uint64_t target =
+              (cs->prrDelivered * cs->ssthresh + denom - 1) / denom;
+            cs->prrSndBudget =
+              (target > cs->prrOut) ? (target - cs->prrOut) : 0;
+          } else {
+            const uint64_t diff =
+              (cs->prrDelivered > cs->prrOut)
+                ? (cs->prrDelivered - cs->prrOut)
+                : 0;
+            const uint64_t limit =
+              std::max<uint64_t>(diff, newlyAckedBytesTotal) + MSS;
+            const uint64_t room = cs->ssthresh - cs->bytesInFlight;
+            cs->prrSndBudget = std::min(limit, room);
+          }
+        }
+      }
+
+      if (!cs->inRecovery) {
+        // Sort ascending by pktNum before feeding CUBIC.
+        std::sort(newlyAcked.begin(), newlyAcked.end(),
+                  [](const AckedInfo& a, const AckedInfo& b) {
+                    return a.pktNum < b.pktNum;
+                  });
+        for (const auto& info : newlyAcked) {
+          onPacketAckedCc(*cs, info.pktNum, info.wireBytes, appLimited);
+        }
+      }
+    }
+  }
+
+  // Cumulative solid_ack backstop (handles messages whose original packet fell
+  // outside the 16-range wire ACK window).
   for (auto it = cs->sendBuf.begin(); it != cs->sendBuf.end();) {
     if (it->first <= solid_ack) {
+      cs->sendBufBytes = (cs->sendBufBytes >= it->second.payload.size())
+                           ? (cs->sendBufBytes - it->second.payload.size())
+                           : 0;
+      cs->retransmitQueue.erase(it->first);
       it = cs->sendBuf.erase(it);
       ackedSomething = true;
     } else {
       break;
     }
   }
-
-  // SACK porosity.
-  for (uint32_t i = 0; i < 32; ++i) {
-    if ((porosity & (uint32_t{1} << i)) == 0)
-      continue;
-    const uint32_t id = solid_ack + 1 + i;
-    if (cs->sendBuf.erase(id) > 0) {
-      ackedSomething = true;
-    }
+  if (cs->nextUnsentSeq <= solid_ack) {
+    cs->nextUnsentSeq = solid_ack + 1;
   }
 
-  // Fire onWritable BEFORE processing incoming messages and BEFORE any
-  // short-circuit return below — the moment sendBuf shrank, the
-  // stream's pending write may become unblocked, and we want the
-  // handler to see it before any other logic on this call stack.
-  // The handler is allowed (and expected) to push() more bytes back
-  // into sendBuf from this callback; that's the whole point.
+  updateZwpTimer(*cs);
+
   if (ackedSomething && cs->handler) {
     DepthGuard g(dispatchDepth_);
     cs->handler->onWritable();
   }
-  // Closed during onWritable (CLOSED, cs still valid): stop here.
   if (cs->handshakeState != HandshakeState::ESTABLISHED)
     return;
 
-  // ---- 2) Process incoming reliable messages ----
-
+  // ---- 3) Process incoming reliable messages ----
+  bool receivedOutOfOrderMsg = false;
   for (uint8_t m = 0; m < reliable_count; ++m) {
     if (buf.getRemainingBytesCount() < RELIABLE_MESSAGE_OVERHEAD) {
       LOGDEBUG << "drop: truncated reliable msg header";
@@ -1602,10 +2114,13 @@ void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
     Bytes msgBytes = readSliceBytes(buf, len);
 
     if (msg_id <= cs->solidAck) {
-      continue; // retransmit; already delivered
+      continue;
     }
     if (cs->reorderBuf.find(msg_id) != cs->reorderBuf.end()) {
-      continue; // already buffered
+      continue;
+    }
+    if (msg_id > cs->solidAck + 1) {
+      receivedOutOfOrderMsg = true;
     }
     cs->reorderBytes += msgBytes.size();
     cs->reorderBuf.emplace(msg_id, std::move(msgBytes));
@@ -1613,10 +2128,6 @@ void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
     if (cs->reorderBuf.size() > config_.maxReorderMessagesPerChannel ||
         cs->reorderBytes > config_.maxReorderBytesPerChannel) {
       LOGDEBUG << "reorder cap breach — closing channel" << VAR(channel_id);
-      // Resource attack: peer sent enough out-of-order messages to
-      // overrun our reorder buffer. We're already closing the channel
-      // (state -> CLOSED, GC'd next pulse); also penalize the peer's
-      // IP so a follow-up handshake can't just redo it.
       reportAbuse(peer, channel_id, AbuseSignal::REORDER_CAP_BREACH);
       cs->handshakeState = HandshakeState::CLOSED;
       cs->closeReason = CloseReason::REORDER_BREACH;
@@ -1624,24 +2135,38 @@ void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
     }
   }
 
-  // ---- 3) Drain anything contiguous from the reorder buffer ----
-  // Each contiguous message fires handler->onReliableMessage in order.
-
+  // ---- 4) Deliver contiguous messages in order ----
   deliverInOrder(peer, channel_id, *cs);
-
-  // Closed during onReliableMessage (CLOSED, cs still valid): stop here.
   if (cs->handshakeState != HandshakeState::ESTABLISHED)
     return;
 
-  // Close before solidAck reaches the wrap ceiling; sender-side backstop.
   if (cs->solidAck >= SEQNO_CLOSE_THRESHOLD) {
     cs->handshakeState = HandshakeState::CLOSED;
     cs->closeReason = CloseReason::SEQNO_EXHAUSTED;
     return;
   }
 
-  // ---- 4) Process the unreliable tail ----
+  // ---- 5) Schedule ACK for ack-eliciting packets ----
+  const bool ackEliciting = (flags & FLAG_ACK_ELICITING) != 0;
+  const bool isProbe = (flags & FLAG_PROBE) != 0;
+  if (ackEliciting || isProbe || reliable_count > 0) {
+    if (pktIsNew || isProbe) {
+      ++cs->ackElicitingSinceLastAck;
+    }
+    const bool immediateAck =
+      isProbe || !cs->hasSentAnything || (maxAckDelayUs_ == 0) ||
+      pktOutOfOrderOrGap || receivedOutOfOrderMsg ||
+      cs->rxAck.hasGap() || (cs->ackElicitingSinceLastAck >= 2);
+    if (!cs->ackPending) {
+      cs->ackPending = true;
+      cs->ackDeadlineUs =
+        immediateAck ? currentTimeUs_ : (currentTimeUs_ + maxAckDelayUs_);
+    } else if (immediateAck) {
+      cs->ackDeadlineUs = currentTimeUs_;
+    }
+  }
 
+  // ---- 6) Process unreliable tail ----
   if (buf.getRemainingBytesCount() > 0) {
     Bytes tail = buf.getRemainingBytes<Bytes>();
     if (cs->handler) {
@@ -1653,11 +2178,7 @@ void Rudp::handleChannelPacket(const SockAddr& peer, const Bytes& payload) {
 
 void Rudp::deliverInOrder(const SockAddr& peer, uint32_t channel_id,
                           ChannelState& cs) {
-  // Walk the reorder buffer from the oldest entry, delivering anything
-  // that's contiguous (msg_id == solidAck + 1).
   while (true) {
-    // onReliableMessage may close the channel (CLOSED, cs still valid).
-    // Stop delivering.
     if (cs.handshakeState != HandshakeState::ESTABLISHED)
       break;
     auto it = cs.reorderBuf.begin();
@@ -1666,11 +2187,13 @@ void Rudp::deliverInOrder(const SockAddr& peer, uint32_t channel_id,
     if (it->first != cs.solidAck + 1)
       break;
 
+    const size_t msgLen = it->second.size();
+    cs.rxBytesDelivered += msgLen;
     if (cs.handler) {
       DepthGuard g(dispatchDepth_);
       cs.handler->onReliableMessage(it->second);
     }
-    cs.reorderBytes -= it->second.size();
+    cs.reorderBytes -= msgLen;
     cs.solidAck = it->first;
     cs.reorderBuf.erase(it);
   }
@@ -1684,26 +2207,30 @@ void Rudp::deliverInOrder(const SockAddr& peer, uint32_t channel_id,
 
 void Rudp::emitHandshake(const SockAddr& peer, uint32_t channel_id,
                          ChannelState& cs, HandshakeKind kind) {
-  // Canonical MINX write pattern: pre-size the destination Bytes to
-  // its max capacity (O(1) on static_vector), wrap in a Buffer, write
-  // fields via put<>(), then trim to buf.getSize(). No hand-rolled
-  // endian/memcpy — logkv::serializer<T> inside put<>() handles the
-  // BE conversion identically to minx.cpp's send path.
   Bytes pkt;
   pkt.resize(pkt.max_size());
   Buffer buf(pkt);
-  buf.put<uint64_t>(KEY_V0_HANDSHAKE);
+  buf.put<uint64_t>(KEY_V1_HANDSHAKE);
   buf.put<uint32_t>(channel_id);
   buf.put<uint8_t>(static_cast<uint8_t>(kind));
   buf.put<uint64_t>(cs.nonceLocal);
-  // Advertised per-channel token bucket parameters (see formal model
-  // at top of this file). Both sides send their LOCAL configuration;
-  // the effective bucket at handshake completion is min(local, peer)
-  // per parameter independently.
   buf.put<uint32_t>(config_.perChannelBytesPerSecond);
   buf.put<uint32_t>(config_.perChannelBurstBytes);
-  pkt.resize(buf.getSize());
 
+  const uint64_t initMaxData = computeLocalMaxDataBytes(cs);
+  const uint32_t wireMaxData = static_cast<uint32_t>(
+    std::min<uint64_t>(initMaxData, std::numeric_limits<uint32_t>::max()));
+  const uint16_t wireRwndMsgs = static_cast<uint16_t>(
+    std::min<size_t>(config_.maxReorderMessagesPerChannel,
+                     std::numeric_limits<uint16_t>::max()));
+  buf.put<uint32_t>(wireMaxData);
+  buf.put<uint16_t>(wireRwndMsgs);
+  cs.lastAdvertisedMaxDataBytes = std::max<uint64_t>(
+    cs.lastAdvertisedMaxDataBytes, wireMaxData);
+  cs.lastAdvertisedMaxMsgId = std::max<uint32_t>(
+    cs.lastAdvertisedMaxMsgId, wireRwndMsgs);
+
+  pkt.resize(buf.getSize());
   cs.lastActivityUs = currentTimeUs_;
   appendCrc32cTrailer(pkt);
   LOGTRACE << "emit handshake" << VAR(channel_id) << VAR(static_cast<int>(kind))
@@ -1712,24 +2239,12 @@ void Rudp::emitHandshake(const SockAddr& peer, uint32_t channel_id,
   listener_->onSend(peer, pkt);
 }
 
-// HS_CLOSE wire layout (after the 8-byte stdext routing key consumed by
-// onPacket):
-//
-//   [channel_id    : uint32 BE]
-//   [kind          : uint8    ]   // HS_CLOSE = 0x02
-//   [session_token : uint64 BE]
-//
-// Total body: 13 bytes. No nonce, no bucket advertisements — HS_CLOSE is
-// a terminal packet, there is nothing left to negotiate. The token is
-// the authenticator: only the two sides of an ESTABLISHED channel know
-// it, so an off-path attacker forging a close is blocked by the
-// session_token check on receipt.
 void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
                               ChannelState& cs) {
   Bytes pkt;
   pkt.resize(pkt.max_size());
   Buffer buf(pkt);
-  buf.put<uint64_t>(KEY_V0_HANDSHAKE);
+  buf.put<uint64_t>(KEY_V1_HANDSHAKE);
   buf.put<uint32_t>(channel_id);
   buf.put<uint8_t>(static_cast<uint8_t>(HS_CLOSE));
   buf.put<uint64_t>(cs.sessionToken);
@@ -1740,126 +2255,386 @@ void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
   listener_->onSend(peer, pkt);
 }
 
-size_t Rudp::emitChannel(const SockAddr& peer, uint32_t channel_id,
-                         ChannelState& cs, size_t maxPackets) {
-  if (maxPackets == 0)
-    return 0;
+bool Rudp::emitOnePacket(const SockAddr& peer, uint32_t channel_id,
+                         ChannelState& cs, bool ackOnly, bool isProbe) {
+  if (cs.nextPktNum >= SEQNO_CLOSE_THRESHOLD) {
+    cs.handshakeState = HandshakeState::CLOSED;
+    cs.closeReason = CloseReason::SEQNO_EXHAUSTED;
+    return false;
+  }
 
-  const uint32_t porosity = computePorosity(cs);
+  // Decide ACK block inclusion & range count.
+  const bool haveRxPkts = !cs.rxAck.empty();
+  const size_t availableRanges =
+    haveRxPkts ? std::min(cs.rxAck.ranges.size(), MAX_ACK_RANGES) : 0;
 
-  // Burst loop: emit up to `maxPackets` packets in one call. Each packet
-  // picks up where the previous one left off in sendBuf, via the local
-  // cursor `it`. Same channel header (ack info, session_token, etc.) on
-  // every packet — the receiver's state hasn't changed during the burst,
-  // so the ack info is the same. The unreliable tail goes only on the
-  // FIRST packet of the burst.
-  auto it = cs.sendBuf.begin();
-  size_t packetsEmitted = 0;
-
-  while (packetsEmitted < maxPackets) {
-    // Refill the bucket to "now" and check the exhaustion latch. The
-    // refill may clear an earlier latch if enough time has passed to
-    // bring tokens back above zero. If it's still latched, stop the
-    // burst — every prior packet in this burst already went out.
-    refillChannelBucket(cs);
-    if (cs.bucketExhausted) {
-      LOGTRACE << "bucket exhausted" << VAR(channel_id) << VAR(packetsEmitted);
-      break;
-    }
-
-    // Pass 1 — measure: figure out exactly how many messages fit in
-    // this packet (and leave `budget` pointing at the bytes remaining
-    // after them, which is the room available for the unreliable
-    // tail). No bytes written yet; `it` is not advanced here.
-    //
-    // CRC_SIZE is reserved at the tail because appendCrc32cTrailer
-    // runs after we serialize the body.
-    const size_t headerSize =
-      MinxStdExtensions::KEY_SIZE + 4 + 8 + 4 + 4 + 1; // 29
-    size_t budget = MAX_PACKET_SIZE - headerSize - CRC_SIZE;
-    size_t reliableCount = 0;
-    auto itScan = it;
-    while (itScan != cs.sendBuf.end() &&
-           reliableCount < MAX_RELIABLE_PER_PACKET) {
-      const size_t needed = RELIABLE_MESSAGE_OVERHEAD + itScan->second.size();
-      if (needed > budget)
-        break;
-      budget -= needed;
-      ++reliableCount;
-      ++itScan;
-    }
-
-    // Pass 2 — write: canonical MINX Buffer write. Knowing reliableCount
-    // up front means we don't need a placeholder-and-patch trick for
-    // the count byte; we just write it at its natural position.
-    Bytes pkt;
-    pkt.resize(pkt.max_size());
-    Buffer buf(pkt);
-    buf.put<uint64_t>(KEY_V0_CHANNEL);
-    buf.put<uint32_t>(channel_id);
-    buf.put<uint64_t>(cs.sessionToken);
-    buf.put<uint32_t>(cs.solidAck);
-    buf.put<uint32_t>(porosity);
-    buf.put<uint8_t>(static_cast<uint8_t>(reliableCount));
-
-    for (auto cit = it; cit != itScan; ++cit) {
-      const auto& [id, body] = *cit;
-      buf.put<uint32_t>(id);
-      buf.put<uint16_t>(static_cast<uint16_t>(body.size()));
-      buf.put(std::span<const char>{body.data(), body.size()});
-    }
-    it = itScan; // commit the burst cursor past the messages we wrote
-
-    // Unreliable tail goes only on the FIRST packet of the burst.
-    // Subsequent packets in the same burst carry only reliable msgs.
-    if (packetsEmitted == 0) {
-      if (!cs.pendingUnreliable.empty()) {
-        if (cs.pendingUnreliable.size() <= budget) {
-          buf.put(std::span<const char>{cs.pendingUnreliable.data(),
-                                        cs.pendingUnreliable.size()});
-        } else {
-          LOGTRACE << "unreliable dropped: no budget"
-                   << VAR(cs.pendingUnreliable.size()) << VAR(budget);
-        }
-        cs.pendingUnreliable.clear();
+  // Peek the size of the first reliable message we want to send so we know
+  // how many ACK ranges can piggyback without crowding out a full-MTU msg.
+  size_t firstMsgNeed = 0;
+  if (!ackOnly) {
+    if (!cs.retransmitQueue.empty()) {
+      auto sit = cs.sendBuf.find(*cs.retransmitQueue.begin());
+      if (sit != cs.sendBuf.end()) {
+        firstMsgNeed = RELIABLE_MESSAGE_OVERHEAD + sit->second.payload.size();
+      }
+    } else {
+      auto it = cs.sendBuf.lower_bound(cs.nextUnsentSeq);
+      if (it != cs.sendBuf.end() &&
+          it->second.endByteOffset <= cs.peerMaxDataBytes &&
+          it->first <= cs.peerMaxMsgId) {
+        firstMsgNeed = RELIABLE_MESSAGE_OVERHEAD + it->second.payload.size();
+      } else if (isProbe && !cs.sendBuf.empty()) {
+        firstMsgNeed =
+          RELIABLE_MESSAGE_OVERHEAD + cs.sendBuf.begin()->second.payload.size();
       }
     }
+  }
 
-    pkt.resize(buf.getSize());
-    appendCrc32cTrailer(pkt);
+  const size_t totalBodyBudget = MAX_PACKET_SIZE - CHANNEL_HEADER_SIZE - CRC_SIZE; // 1236
+  size_t ackRangesToWrite = 0;
+  size_t ackBlockSize = 0;
+  if (haveRxPkts) {
+    // At least 1 ACK range always fits alongside MAX_MESSAGE_SIZE (9 + 6 + 1221 = 1236).
+    size_t maxAckBudget =
+      (totalBodyBudget >= firstMsgNeed) ? (totalBodyBudget - firstMsgNeed) : 0;
+    if (maxAckBudget >= ACK_BASE_SIZE) {
+      const size_t extraFit =
+        (maxAckBudget - ACK_BASE_SIZE) / ACK_EXTRA_RANGE_SIZE;
+      ackRangesToWrite = std::min(availableRanges, 1 + extraFit);
+    }
+    // Validate gap encoding won't exceed uint16; trim ackRangesToWrite if needed.
+    if (ackRangesToWrite > 1) {
+      size_t validCount = 1;
+      for (size_t i = 1; i < ackRangesToWrite; ++i) {
+        const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
+        const uint32_t curHigh = cs.rxAck.ranges[i].second;
+        if (static_cast<uint64_t>(prevLow) <=
+            static_cast<uint64_t>(curHigh) + 1)
+          break;
+        const uint64_t gap = static_cast<uint64_t>(prevLow) - curHigh - 1;
+        if (gap == 0 || gap - 1 > std::numeric_limits<uint16_t>::max())
+          break;
+        ++validCount;
+      }
+      ackRangesToWrite = validCount;
+    }
+    if (ackRangesToWrite > 0) {
+      ackBlockSize =
+        ACK_BASE_SIZE + (ackRangesToWrite - 1) * ACK_EXTRA_RANGE_SIZE;
+    }
+  }
 
-    LOGTRACE << "emit channel" << VAR(channel_id) << VAR(reliableCount)
-             << VAR(pkt.size()) << VAR(packetsEmitted);
-    cs.metrics.bytesSent += pkt.size();
-    listener_->onSend(peer, pkt);
-    ++packetsEmitted;
+  // If we have multiple SACK ranges AND an ACK is actively due AND we had to
+  // truncate ranges to fit a huge message, emit a dedicated tiny ACK-only
+  // packet first so the peer gets complete SACK visibility without delay!
+  if (!ackOnly && cs.ackPending && availableRanges > ackRangesToWrite &&
+      availableRanges > 1) {
+    emitOnePacket(peer, channel_id, cs, /*ackOnly=*/true, /*isProbe=*/false);
+    if (cs.handshakeState != HandshakeState::ESTABLISHED)
+      return false;
+    // Re-check nextPktNum after recursive ACK-only emit.
+    if (cs.nextPktNum >= SEQNO_CLOSE_THRESHOLD) {
+      cs.handshakeState = HandshakeState::CLOSED;
+      cs.closeReason = CloseReason::SEQNO_EXHAUSTED;
+      return false;
+    }
+  }
 
-    // Charge the bucket for this packet's bytes. If tokens hit zero,
-    // the next iteration's refill+check will stop the burst. If the
-    // packet overshot (cost > tokens), the overshoot is absorbed —
-    // see the formal model comment for why this is deliberate.
-    chargeChannelBucket(cs, pkt.size());
+  size_t payloadBudget = totalBodyBudget - ackBlockSize;
 
-    // Continue the burst only if there are more reliable msgs queued.
-    // (The first packet always emits — even with zero reliable msgs —
-    // because it carries fresh ack info or unreliable. Subsequent
-    // packets in the burst only exist to drain sendBuf faster.)
-    if (it == cs.sendBuf.end())
+  // Select reliable messages to pack into this packet.
+  struct PickedMsg {
+    uint32_t id;
+    OutboundMessage* om;
+    bool isRetransmit;
+  };
+  std::vector<PickedMsg> picked;
+  bool anyRetransmit = false;
+
+  if (!ackOnly) {
+    // 1) Lost messages first (oldest holes first, never blocked by rwnd).
+    while (!cs.retransmitQueue.empty() &&
+           picked.size() < MAX_RELIABLE_PER_PACKET) {
+      const uint32_t mid = *cs.retransmitQueue.begin();
+      auto sit = cs.sendBuf.find(mid);
+      if (sit == cs.sendBuf.end()) {
+        cs.retransmitQueue.erase(cs.retransmitQueue.begin());
+        continue;
+      }
+      const size_t needed =
+        RELIABLE_MESSAGE_OVERHEAD + sit->second.payload.size();
+      if (needed > payloadBudget)
+        break;
+      payloadBudget -= needed;
+      cs.retransmitQueue.erase(cs.retransmitQueue.begin());
+      picked.push_back({mid, &sit->second, true});
+      anyRetransmit = true;
+    }
+
+    // 2) Fresh unsent messages (subject to peer flow control).
+    auto it = cs.sendBuf.lower_bound(cs.nextUnsentSeq);
+    while (it != cs.sendBuf.end() && picked.size() < MAX_RELIABLE_PER_PACKET) {
+      if (it->second.endByteOffset > cs.peerMaxDataBytes ||
+          it->first > cs.peerMaxMsgId) {
+        break;
+      }
+      const size_t needed =
+        RELIABLE_MESSAGE_OVERHEAD + it->second.payload.size();
+      if (needed > payloadBudget)
+        break;
+      payloadBudget -= needed;
+      picked.push_back({it->first, &it->second, false});
+      cs.nextUnsentSeq = it->first + 1;
+      if (it->second.endByteOffset > cs.txDataBytes) {
+        cs.txDataBytes = it->second.endByteOffset;
+      }
+      ++it;
+    }
+
+    // 3) PTO probe fallback: if nothing was lost or unsent within window,
+    //    re-send the oldest unacked message(s) from sendBuf to heal tail loss!
+    if (isProbe && picked.empty() && !cs.sendBuf.empty()) {
+      for (auto pit = cs.sendBuf.begin();
+           pit != cs.sendBuf.end() && picked.size() < MAX_RELIABLE_PER_PACKET;
+           ++pit) {
+        if (pit->second.state == MsgState::UNSENT)
+          break; // Don't bypass flow control on unsent messages.
+        const size_t needed =
+          RELIABLE_MESSAGE_OVERHEAD + pit->second.payload.size();
+        if (needed > payloadBudget)
+          break;
+        payloadBudget -= needed;
+        picked.push_back({pit->first, &pit->second, true});
+        anyRetransmit = true;
+      }
+    }
+  }
+
+  // Optional unreliable tail (not on pure ACK-only packets).
+  bool includeUnreliable = false;
+  if (!ackOnly && !cs.pendingUnreliable.empty()) {
+    if (cs.pendingUnreliable.size() <= payloadBudget) {
+      includeUnreliable = true;
+    } else if (picked.empty()) {
+      LOGTRACE << "unreliable dropped: no budget"
+               << VAR(cs.pendingUnreliable.size()) << VAR(payloadBudget);
+      cs.pendingUnreliable.clear();
+    }
+  }
+
+  const bool ackEliciting = !picked.empty() || isProbe;
+  const bool inFlight = !picked.empty() || isProbe;
+  uint8_t flags = 0;
+  if (ackRangesToWrite > 0)
+    flags |= FLAG_HAS_ACK;
+  if (ackEliciting)
+    flags |= FLAG_ACK_ELICITING;
+  if (isProbe)
+    flags |= FLAG_PROBE;
+
+  const uint32_t pktNum = cs.nextPktNum++;
+  const uint64_t advMaxData = computeLocalMaxDataBytes(cs);
+  const uint32_t advMaxMsgId = computeLocalMaxMsgId(cs);
+  const uint16_t advRwndMsgs = static_cast<uint16_t>(
+    std::min<uint64_t>(
+      (advMaxMsgId >= cs.solidAck) ? (advMaxMsgId - cs.solidAck) : 0,
+      std::numeric_limits<uint16_t>::max()));
+
+  cs.lastAdvertisedMaxDataBytes = advMaxData;
+  cs.lastAdvertisedMaxMsgId = advMaxMsgId;
+
+  // Serialize packet.
+  Bytes pkt;
+  pkt.resize(pkt.max_size());
+  Buffer buf(pkt);
+  buf.put<uint64_t>(KEY_V1_CHANNEL);
+  buf.put<uint32_t>(channel_id);
+  buf.put<uint64_t>(cs.sessionToken);
+  buf.put<uint32_t>(pktNum);
+  buf.put<uint8_t>(flags);
+  buf.put<uint64_t>(advMaxData);
+  buf.put<uint16_t>(advRwndMsgs);
+  buf.put<uint32_t>(cs.solidAck);
+  buf.put<uint8_t>(static_cast<uint8_t>(picked.size()));
+
+  if (ackRangesToWrite > 0) {
+    const uint32_t h0 = cs.rxAck.ranges[0].second;
+    const uint32_t l0 = cs.rxAck.ranges[0].first;
+    const uint64_t rawDelayUs =
+      (currentTimeUs_ > cs.rxAck.largestPktTimeUs)
+        ? (currentTimeUs_ - cs.rxAck.largestPktTimeUs)
+        : 0;
+    const uint16_t delayUnits = static_cast<uint16_t>(
+      std::min<uint64_t>(rawDelayUs / ACK_DELAY_UNIT_US,
+                         std::numeric_limits<uint16_t>::max()));
+    const uint16_t firstLen = static_cast<uint16_t>(
+      std::min<uint32_t>(h0 - l0, std::numeric_limits<uint16_t>::max()));
+    buf.put<uint32_t>(h0);
+    buf.put<uint16_t>(delayUnits);
+    buf.put<uint8_t>(static_cast<uint8_t>(ackRangesToWrite));
+    buf.put<uint16_t>(firstLen);
+    for (size_t i = 1; i < ackRangesToWrite; ++i) {
+      const uint32_t prevLow = cs.rxAck.ranges[i - 1].first;
+      const uint32_t curHigh = cs.rxAck.ranges[i].second;
+      const uint32_t curLow = cs.rxAck.ranges[i].first;
+      const uint16_t gapMinus1 =
+        static_cast<uint16_t>(prevLow - curHigh - 2);
+      const uint16_t rLen = static_cast<uint16_t>(
+        std::min<uint32_t>(curHigh - curLow,
+                           std::numeric_limits<uint16_t>::max()));
+      buf.put<uint16_t>(gapMinus1);
+      buf.put<uint16_t>(rLen);
+    }
+  }
+
+  std::vector<uint32_t> carriedIds;
+  carriedIds.reserve(picked.size());
+  for (auto& pm : picked) {
+    buf.put<uint32_t>(pm.id);
+    buf.put<uint16_t>(static_cast<uint16_t>(pm.om->payload.size()));
+    buf.put(std::span<const char>{pm.om->payload.data(), pm.om->payload.size()});
+    pm.om->state = MsgState::IN_FLIGHT;
+    ++pm.om->inFlightCount;
+    carriedIds.push_back(pm.id);
+  }
+
+  if (includeUnreliable) {
+    buf.put(std::span<const char>{cs.pendingUnreliable.data(),
+                                  cs.pendingUnreliable.size()});
+    cs.pendingUnreliable.clear();
+  }
+
+  pkt.resize(buf.getSize());
+  appendCrc32cTrailer(pkt);
+  const uint32_t wireSize = static_cast<uint32_t>(pkt.size());
+
+  // Record in-flight / ack-eliciting packet for RFC 9002 recovery.
+  if (ackEliciting || inFlight) {
+    SentPacket sp;
+    sp.sentTimeUs = currentTimeUs_;
+    sp.wireBytes = wireSize;
+    sp.ackEliciting = ackEliciting;
+    sp.inFlight = inFlight;
+    sp.msgIds = std::move(carriedIds);
+    cs.sentPackets.emplace(pktNum, std::move(sp));
+    if (inFlight) {
+      cs.bytesInFlight += wireSize;
+      if (cs.inRecovery && !isProbe) {
+        cs.prrOut += wireSize;
+        cs.prrSndBudget =
+          (cs.prrSndBudget > wireSize) ? (cs.prrSndBudget - wireSize) : 0;
+      }
+    }
+    if (ackEliciting) {
+      ++cs.ackElicitingInFlight;
+      cs.lastAckElicitingSentUs = currentTimeUs_;
+    }
+  }
+
+  if (anyRetransmit) {
+    ++cs.packetsRetransmitted;
+  }
+  ++cs.packetsSent;
+
+  // Clear ACK pending state once we've actually carried an ACK (or window update).
+  if (ackRangesToWrite > 0 || cs.windowUpdatePending) {
+    cs.ackPending = false;
+    cs.windowUpdatePending = false;
+    cs.ackElicitingSinceLastAck = 0;
+    cs.ackDeadlineUs = 0;
+  }
+
+  cs.hasSentAnything = true;
+  cs.lastActivityUs = currentTimeUs_;
+  cs.metrics.bytesSent += wireSize;
+
+  LOGTRACE << "emit channel v1" << VAR(channel_id) << VAR(pktNum)
+           << VAR(picked.size()) << VAR(wireSize) << VAR(isProbe);
+  listener_->onSend(peer, pkt);
+
+  // Charge token bucket and pacer on non-ACK-only packets.
+  if (!ackOnly) {
+    chargeChannelBucket(cs, wireSize);
+    if (!isProbe) {
+      chargePacer(cs, wireSize);
+    }
+  }
+
+  updateZwpTimer(cs);
+  return true;
+}
+
+size_t Rudp::driveChannelSend(const SockAddr& peer, uint32_t channel_id,
+                              ChannelState& cs, size_t maxPackets,
+                              bool ignorePacing) {
+  if (cs.handshakeState != HandshakeState::ESTABLISHED || maxPackets == 0)
+    return 0;
+
+  size_t emitted = 0;
+
+  auto hasReliableWork = [&]() -> bool {
+    if (!cs.retransmitQueue.empty())
+      return true;
+    auto it = cs.sendBuf.lower_bound(cs.nextUnsentSeq);
+    if (it != cs.sendBuf.end() &&
+        it->second.endByteOffset <= cs.peerMaxDataBytes &&
+        it->first <= cs.peerMaxMsgId) {
+      return true;
+    }
+    return false;
+  };
+
+  while (emitted < maxPackets) {
+    if (cs.handshakeState != HandshakeState::ESTABLISHED)
       break;
+
+    const bool reliableReady = hasReliableWork();
+    const bool unreliableReady = !cs.pendingUnreliable.empty();
+    if (!reliableReady && !unreliableReady)
+      break;
+
+    // 1) Optional operator token bucket ceiling.
+    refillChannelBucket(cs);
+    if (cs.bucketEnabled && cs.bucketExhausted) {
+      LOGTRACE << "bucket exhausted" << VAR(channel_id) << VAR(emitted);
+      break;
+    }
+
+    // 2) Congestion window + PRR gate (for reliable traffic; pure unreliable
+    //    datagrams only require cwnd headroom or empty flight).
+    const bool cwndAllows =
+      (cs.bytesInFlight < cs.cwnd) ||
+      (cs.inRecovery && cs.prrSndBudget > 0) ||
+      (cs.bytesInFlight == 0);
+    if (!cwndAllows)
+      break;
+
+    // 3) Microsecond EDT pacer gate.
+    if (!ignorePacing && cs.hasRttSample && cs.srttUs > 0 &&
+        currentTimeUs_ < cs.nextPacingTimeUs) {
+      break;
+    }
+
+    if (!emitOnePacket(peer, channel_id, cs, /*ackOnly=*/false,
+                       /*isProbe=*/false)) {
+      break;
+    }
+    ++emitted;
   }
 
-  // Only record the "last sent" ack state if we actually put a packet
-  // on the wire in this call. A pure bucket-stall (packetsEmitted == 0)
-  // means nothing reached the peer, so our outbound ack state is still
-  // stale and the next pulse must retry.
-  if (packetsEmitted > 0) {
-    cs.lastSentSolidAck = cs.solidAck;
-    cs.lastSentPorosity = porosity;
-    cs.hasSentAnything = true;
-    cs.lastActivityUs = currentTimeUs_;
+  // If no data packet piggybacked a due ACK / window update, emit an ACK-only
+  // packet now (ACK-only bypasses cwnd and pacer per RFC 9002).
+  if (cs.handshakeState == HandshakeState::ESTABLISHED &&
+      ((cs.ackPending && currentTimeUs_ >= cs.ackDeadlineUs) ||
+       cs.windowUpdatePending)) {
+    if (emitOnePacket(peer, channel_id, cs, /*ackOnly=*/true,
+                      /*isProbe=*/false)) {
+      ++emitted;
+    }
   }
 
-  return packetsEmitted;
+  updateZwpTimer(cs);
+  return emitted;
 }
 
 } // namespace minx

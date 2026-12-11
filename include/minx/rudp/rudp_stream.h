@@ -4,7 +4,6 @@
 /**
  * ==========================================================================
  * NOTE: RUDP is an experimental protocol.
- *       Both the code and the docs are mostly machine-generated.
  * ==========================================================================
  *
  * RudpStream — Asio AsyncStream adapter for a single RUDP channel.
@@ -14,47 +13,10 @@
  * pipes, ad-hoc serializers) can read/write through RUDP without
  * knowing anything about RUDP's wire format.
  *
- * --- Shape ---
- *
- * RudpStream IS a Rudp::ChannelHandler. The application's
- * Rudp::Listener::onAccept returns a freshly-constructed
- * std::shared_ptr<RudpStream> for inbound channels; for outbound,
- * the application passes the stream to Rudp::registerChannel(p, c, ...).
- * Rudp injects rudp() / peer() / channelId() back-references and
- * dispatches per-channel events directly to the stream's overrides.
- *
- * --- Unreliable on a stream channel ---
- *
- * Unreliable RUDP messages are the optional datagram tail of CHANNEL
- * packets — out-of-band to the reliable byte sequence and with no
- * meaningful translation to a stream abstraction. RudpStream never
- * mixes unreliable bytes into the byte stream's read path. By default
- * onUnreliableMessage just drops; the application may install
- * setUnreliableSink() to receive them and decide policy (log,
- * abuse-report, force-close, ignore). Receiving unreliable on a
- * stream channel is unusual and arguably suspicious.
- *
- * --- Lifecycle ---
- *
- * close() — application-side teardown. Marks the stream closed,
- * completes pending handlers with eof, AND tears down the underlying
- * RUDP channel via rudp()->closeChannel(...). 99% default intent.
- *
- * shutdown(timeout) — graceful close. Stops accepting new writes
- * (subsequent async_write_some returns eof). Allows any in-flight
- * write to drain into Rudp's sendBuf, then asks Rudp to fire
- * HS_CLOSE only after sendBuf empties (or `timeout` elapses,
- * whichever comes first). Use when the application wants the peer
- * to see EOF after its final bytes — equivalent to TCP's default
- * close-with-FIN, with `timeout` playing the SO_LINGER role.
- * Pending reads remain valid until onClosed actually fires.
- *
- * detach() — close the stream but leave the underlying RUDP channel
- * alive. Same handler-completion semantics. Rare.
- *
- * onClosed(reason) — driven by Rudp when the channel ended on its
- * own. Pending handlers complete with operation_aborted; reason
- * stored in getCloseReason().
+ * In RUDP v1, RudpStream transparently feeds its unread inbound buffer
+ * occupancy back into Rudp's end-to-end flow control (rwnd), so a slow
+ * reader smoothly throttles the remote sender instead of growing memory
+ * without bound.
  *
  * --- Threading ---
  *
@@ -72,6 +34,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/system/error_code.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -88,13 +51,6 @@ class RudpStream : public Rudp::ChannelHandler {
 public:
   using executor_type = boost::asio::any_io_executor;
 
-  /// Construct a stream. Rudp injects the back-references
-  /// (rudp() / peer() / channelId()) when the stream is bound to a
-  /// channel — either via Rudp::registerChannel() (outbound) or by
-  /// being returned from Listener::onAccept() (inbound). Per-channel
-  /// methods on this class are safe to invoke only AFTER onOpened()
-  /// has fired. A read or a write may start before that: a write waits,
-  /// and goes to Rudp when Rudp binds the stream.
   explicit RudpStream(executor_type ex);
   ~RudpStream() override;
 
@@ -118,54 +74,28 @@ public:
   // Application controls
   // -----------------------------------------------------------------------
 
-  /// Install a sink for unreliable bytes. Default: dropped silently.
-  /// Pass an empty function to remove.
   using UnreliableSink = std::function<void(const Bytes& msg)>;
   void setUnreliableSink(UnreliableSink sink);
 
-  /// Close the stream AND tear down the underlying RUDP channel via
-  /// rudp()->closeChannel(peer(), channelId(), APPLICATION). Pending
-  /// handlers complete with eof. Idempotent.
+  /// Optional override for the stream's advertised receive flow-control
+  /// window (bytes). 0 (default) inherits RudpConfig::maxReorderBytesPerChannel.
+  void setMaxReceiveBufferBytes(std::size_t maxBytes);
+
   void close();
 
-  /// Graceful close: stop accepting new writes, let any in-flight
-  /// async_write_some drain into Rudp's sendBuf, and ask Rudp to
-  /// fire HS_CLOSE only after sendBuf empties — or after `timeout`
-  /// elapses, whichever comes first (then it falls back to RST).
-  /// New async_write_some calls after shutdown() return
-  /// boost::asio::error::eof. Pending reads stay live until Rudp
-  /// fires onClosed. Idempotent. Use when "the peer should see
-  /// EOF *after* my final bytes" matters; for fire-and-forget
-  /// teardown, use close() instead. Before the channel is ESTABLISHED:
-  /// with bytes queued, the close waits for ESTABLISHED, so `timeout`
-  /// starts there (the handshake retries bound the wait); with no bytes,
-  /// the channel closes at once.
   void shutdown(std::chrono::microseconds timeout);
 
-  /// Close the stream WITHOUT tearing down the underlying RUDP
-  /// channel. Same handler-completion semantics as close(). Rare;
-  /// for keep-alive scenarios where another consumer drives the
-  /// channel. Idempotent.
   void detach();
 
-  /// Exempt this channel from idle GC (Rudp::setChannelPersistent). The
-  /// channel stays up with no traffic and needs no keepalive; liveness is
-  /// the application's concern. Safe only after onOpened() has wired the
-  /// back-references; a no-op if not yet bound.
   void setPersistent(bool persistent = true);
 
-  /// True until the stream is closed by any path.
   bool is_open() const noexcept { return !closed_; }
 
-  /// CloseReason that ended this stream, if any. Populated by
-  /// onClosed(); close()/detach() leave this nullopt.
   std::optional<Rudp::CloseReason> getCloseReason() const noexcept {
     return closeReason_;
   }
 
-  /// Bytes sitting in the read buffer. Test/debug only — production
-  /// uses async_read_some.
-  std::size_t available() const noexcept { return inboundBuf_.size(); }
+  std::size_t available() const noexcept { return inboundBytes_; }
 
   // -----------------------------------------------------------------------
   // Asio AsyncStream concept
@@ -200,14 +130,54 @@ private:
     std::function<void(boost::system::error_code, std::size_t)>;
 
   template <typename Handler> static ErasedHandler eraseHandler(Handler&& h) {
-    auto holder = std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(h));
+    auto holder =
+      std::make_shared<std::decay_t<Handler>>(std::forward<Handler>(h));
     return ErasedHandler(
       [holder](boost::system::error_code ec, std::size_t n) mutable {
         (*holder)(ec, n);
       });
   }
 
-  std::size_t drainBytes(uint8_t* dst, std::size_t maxBytes);
+  template <typename MutableBufferSequence>
+  std::size_t drainToBuffers(const MutableBufferSequence& buffers) {
+    const std::size_t capacity = boost::asio::buffer_size(buffers);
+    const std::size_t take = std::min(capacity, inboundBytes_);
+    if (take == 0)
+      return 0;
+
+    std::vector<boost::asio::const_buffer> slices;
+    std::size_t remaining = take;
+    std::size_t offset = frontOffset_;
+    for (const auto& chunk : inboundChunks_) {
+      if (remaining == 0)
+        break;
+      const std::size_t avail = chunk.size() - offset;
+      const std::size_t use = std::min(avail, remaining);
+      slices.emplace_back(chunk.data() + offset, use);
+      remaining -= use;
+      offset = 0;
+    }
+
+    const std::size_t copied = boost::asio::buffer_copy(buffers, slices);
+
+    std::size_t toConsume = copied;
+    while (toConsume > 0 && !inboundChunks_.empty()) {
+      const std::size_t avail = inboundChunks_.front().size() - frontOffset_;
+      if (toConsume < avail) {
+        frontOffset_ += toConsume;
+        toConsume = 0;
+      } else {
+        toConsume -= avail;
+        inboundChunks_.pop_front();
+        frontOffset_ = 0;
+      }
+    }
+    inboundBytes_ = (inboundBytes_ >= copied) ? (inboundBytes_ - copied) : 0;
+    syncReceiveWindow();
+    return copied;
+  }
+
+  void syncReceiveWindow();
   void drainPendingWrite();
   void doClose(bool tearDownChannel);
   static boost::system::error_code closeReasonToError(Rudp::CloseReason r);
@@ -218,14 +188,8 @@ private:
   void startRead(const MutableBufferSequence& buffers, Handler&& handler) {
     auto erased = eraseHandler(std::forward<Handler>(handler));
 
-    if (!inboundBuf_.empty()) {
-      const std::size_t capacity = boost::asio::buffer_size(buffers);
-      std::size_t take =
-        std::min(capacity, static_cast<std::size_t>(inboundBuf_.size()));
-      std::vector<uint8_t> tmp(take);
-      std::size_t copied = drainBytes(tmp.data(), take);
-      boost::asio::buffer_copy(buffers,
-                               boost::asio::buffer(tmp.data(), copied));
+    if (inboundBytes_ > 0) {
+      const std::size_t copied = drainToBuffers(buffers);
       postRead(std::move(erased), copied);
       return;
     }
@@ -243,13 +207,7 @@ private:
         postError(std::move(handler), ec);
         return;
       }
-      const std::size_t cap = boost::asio::buffer_size(buffers);
-      std::size_t take =
-        std::min(cap, static_cast<std::size_t>(inboundBuf_.size()));
-      std::vector<uint8_t> tmp(take);
-      std::size_t copied = drainBytes(tmp.data(), take);
-      boost::asio::buffer_copy(buffers,
-                               boost::asio::buffer(tmp.data(), copied));
+      const std::size_t copied = drainToBuffers(buffers);
       postRead(std::move(handler), copied);
     };
   }
@@ -285,7 +243,10 @@ private:
 
   executor_type ex_;
 
-  std::deque<uint8_t> inboundBuf_;
+  std::deque<Bytes> inboundChunks_;
+  std::size_t frontOffset_ = 0;
+  std::size_t inboundBytes_ = 0;
+  std::size_t maxRecvBufferBytes_ = 0;
   std::function<void(boost::system::error_code)> pendingReader_;
 
   std::vector<uint8_t> pendingWriteBuf_;
@@ -296,26 +257,12 @@ private:
   std::optional<Rudp::CloseReason> closeReason_;
   bool closed_ = false;
 
-  // shutdown() state. shutdownPending_ is set the moment shutdown()
-  // is called; new async_write_some calls then return eof. If
-  // pendingWriteHandler_ is non-null at that time, drainPendingWrite
-  // is allowed to finish pushing into Rudp's sendBuf and *then*
-  // schedules the deferred close via rudp()->closeChannel(...,
-  // shutdownTimeout_). If no write is in flight, the deferred close
-  // is scheduled immediately by shutdown() itself.
   bool shutdownPending_ = false;
   std::chrono::microseconds shutdownTimeout_{0};
 
-  // True once the channel is ESTABLISHED. Rudp drains a channel before its
-  // HS_CLOSE only when it is ESTABLISHED; before that, a close drops the
-  // queued bytes. So the deferred close of shutdown() waits for this, when
-  // bytes went to Rudp before it (pushedBytes_). With no bytes, the close
-  // is at once, as before.
   bool established_ = false;
   bool pushedBytes_ = false;
 
-  // Ask Rudp for the deferred close of shutdown(), once the channel is
-  // ESTABLISHED and no write is in flight.
   void closeAfterDrain();
 };
 
