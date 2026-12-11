@@ -6329,4 +6329,125 @@ BOOST_AUTO_TEST_CASE(TestRudpEnforcesMaxDataAgainstInOrderOverflow) {
              static_cast<int>(Rudp::AbuseSignal::REORDER_CAP_BREACH));
 }
 
+// Regression (Scan #2 L1): Zero-Window Probe (ZWP) backoff must NOT reset
+// zwpCount when the probe itself puts ackElicitingInFlight > 0; consecutive
+// ZWP intervals while rwnd stays 0 must back off exponentially (100ms -> 200ms
+// -> 400ms -> 800ms -> 1600ms -> 2000ms) and reset once the window reopens.
+BOOST_AUTO_TEST_CASE(TestRudpZwpBacksOffExponentiallyAndResetsOnReopen) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.rngSeed = 0x6201;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+
+  cfg.rngSeed = 0x6202;
+  TestListener bobL;
+  struct WindowHolder : TestChannelHandler {
+    size_t buffered = 0;
+    size_t cap = 2048;
+    void onOpened() override {
+      TestChannelHandler::onOpened();
+      rudp()->updateReceiveBuffer(peer(), channelId(), 0, cap);
+    }
+    void onReliableMessage(const Bytes& m) override {
+      TestChannelHandler::onReliableMessage(m);
+      buffered += m.size();
+      rudp()->updateReceiveBuffer(peer(), channelId(), buffered, cap);
+    }
+    void drainAll() {
+      buffered = 0;
+      rudp()->updateReceiveBuffer(peer(), channelId(), 0, cap);
+    }
+  };
+  std::shared_ptr<WindowHolder> bobH;
+  bobL.handlerFactory = [&](const SockAddr&, uint32_t) {
+    bobH = std::make_shared<WindowHolder>();
+    return bobH;
+  };
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41311), bA = makeAddr(41312);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+
+  // Establish channel and fill Bob's 2048-byte window, plus queue a blocked msg.
+  BOOST_REQUIRE(aliceL.push(alice, bA, 73, Bn('A', 1024), true));
+  alice.flush();
+  wire.deliverAll(now += 1'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 73));
+  BOOST_REQUIRE(bob.isEstablished(aA, 73));
+  BOOST_REQUIRE(alice.push(bA, 73, Bn('B', 1024), true));
+  BOOST_REQUIRE(alice.push(bA, 73, Bn('C', 512), true)); // blocked by rwnd==0
+  alice.flush();
+  wire.deliverAll(now += 1'000);
+  bob.tick(now += 10'000);
+  wire.deliverAll(now += 1'000);
+
+  // Confirm Bob received 2048 B and Alice's 3rd msg is blocked with 0 in flight.
+  BOOST_REQUIRE_EQUAL(bobH->buffered, 2048u);
+  const auto st0 = alice.transportStatsFor(bA, 73);
+  BOOST_REQUIRE(st0.has_value());
+  BOOST_REQUIRE_EQUAL(st0->bytesInFlight, 0u);
+  wire.clearQueue();
+
+  // Record timestamps of 4 consecutive ZWP probes while Bob keeps rwnd == 0.
+  std::vector<uint64_t> zwpTimes;
+  for (int step = 0; step < 300 && zwpTimes.size() < 4; ++step) {
+    now += 10'000; // 10ms steps
+    alice.tick(now);
+    if (!wire.queue.empty()) {
+      zwpTimes.push_back(now);
+      wire.deliverAll(now); // Bob immediately ACKs the probe (still rwnd == 0)
+    }
+    bob.tick(now);
+    wire.deliverAll(now);
+  }
+
+  BOOST_REQUIRE_EQUAL(zwpTimes.size(), 4u);
+  const uint64_t gap1 = zwpTimes[1] - zwpTimes[0]; // expected ~200ms
+  const uint64_t gap2 = zwpTimes[2] - zwpTimes[1]; // expected ~400ms
+  const uint64_t gap3 = zwpTimes[3] - zwpTimes[2]; // expected ~800ms
+  BOOST_TEST((gap1 >= 180'000u && gap1 <= 240'000u), "gap1=" << gap1);
+  BOOST_TEST((gap2 >= 360'000u && gap2 <= 440'000u), "gap2=" << gap2);
+  BOOST_TEST((gap3 >= 760'000u && gap3 <= 860'000u), "gap3=" << gap3);
+
+  // Now Bob drains his buffer -> window reopens, msg C is delivered, and
+  // zwpCount must reset back to 0! Verify by refilling Bob's window and
+  // checking the next ZWP fires promptly (~100ms, NOT ~1600ms).
+  bobH->drainAll();
+  wire.deliverAll(now += 1'000);
+  alice.tick(now += 10'000);
+  wire.deliverAll(now += 1'000);
+  BOOST_REQUIRE_EQUAL(bobH->buffered, 512u);
+
+  // Refill Bob's 2048-byte window (1536 more bytes) + push another blocked msg.
+  BOOST_REQUIRE(alice.push(bA, 73, Bn('D', 1024), true));
+  BOOST_REQUIRE(alice.push(bA, 73, Bn('E', 512), true));
+  BOOST_REQUIRE(alice.push(bA, 73, Bn('F', 512), true)); // blocked again
+  alice.flush();
+  wire.deliverAll(now += 1'000);
+  bob.tick(now += 10'000);
+  wire.deliverAll(now += 1'000);
+  BOOST_REQUIRE_EQUAL(bobH->buffered, 2048u);
+  wire.clearQueue();
+
+  const uint64_t blockedAt = now;
+  uint64_t firstResetZwp = 0;
+  for (int step = 0; step < 30; ++step) {
+    now += 10'000;
+    alice.tick(now);
+    if (!wire.queue.empty()) {
+      firstResetZwp = now;
+      break;
+    }
+  }
+  BOOST_REQUIRE(firstResetZwp > 0u);
+  const uint64_t resetDelay = firstResetZwp - blockedAt;
+  BOOST_TEST(resetDelay <= 150'000u,
+             "ZWP backoff did not reset after window reopened: " << resetDelay);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

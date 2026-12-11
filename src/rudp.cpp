@@ -871,20 +871,22 @@ void Rudp::updateZwpTimer(ChannelState& cs) {
   // Only arm ZWP when we have unsent data blocked by peer rwnd, nothing to
   // retransmit, and nothing ack-eliciting currently in flight (otherwise
   // in-flight ACKs / PTO will bring back fresh window updates).
-  if (cs.retransmitQueue.empty() && cs.ackElicitingInFlight == 0 &&
-      isFlowControlBlocked(cs)) {
+  const bool blocked = isFlowControlBlocked(cs);
+  if (cs.retransmitQueue.empty() && cs.ackElicitingInFlight == 0 && blocked) {
     if (cs.zwpDeadlineUs == 0) {
       const uint64_t base =
         std::clamp(cs.hasRttSample ? std::max(2 * cs.srttUs, ZWP_MIN_US)
                                    : ZWP_MIN_US,
                    ZWP_MIN_US, ZWP_MAX_US);
-      const uint32_t shift = std::min<uint32_t>(cs.zwpCount, 4);
+      const uint32_t shift = std::min<uint32_t>(cs.zwpCount, 5);
       const uint64_t delay = std::min(base << shift, ZWP_MAX_US);
       cs.zwpDeadlineUs = currentTimeUs_ + delay;
     }
   } else {
     cs.zwpDeadlineUs = 0;
-    cs.zwpCount = 0;
+    if (!blocked) {
+      cs.zwpCount = 0;
+    }
   }
 }
 
