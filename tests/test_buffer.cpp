@@ -146,4 +146,17 @@ BOOST_AUTO_TEST_CASE(EmptyBufferDataIsNull) {
   BOOST_CHECK(buf.data() == nullptr);
 }
 
+// Regression: when read cursor exceeds data size (r_ > s_), get() must throw
+// std::out_of_range instead of underflowing s_ - r_ and reading out of bounds.
+BOOST_AUTO_TEST_CASE(GetThrowsWhenReadPosPastDataSize) {
+  std::vector<uint8_t> store(8, 0xAA);
+  minx::Buffer buf(store);
+  buf.setSize(2);
+  buf.setReadPos(store.size());
+
+  BOOST_CHECK_THROW(buf.get<uint8_t>(), std::out_of_range);
+  uint32_t out = 0;
+  BOOST_CHECK_THROW(buf.get(out), std::out_of_range);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

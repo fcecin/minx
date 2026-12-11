@@ -96,7 +96,7 @@ public:
   }
 
   template <typename V> void get(V&& val) {
-    logkv::Reader reader(buf_.data() + r_, s_ - r_);
+    logkv::Reader reader(buf_.data() + r_, getRemainingBytesCount());
     try {
       reader.read(val);
       r_ += reader.bytes_processed();
@@ -107,7 +107,7 @@ public:
 
   template <typename V> V get() {
     V val;
-    logkv::Reader reader(buf_.data() + r_, s_ - r_);
+    logkv::Reader reader(buf_.data() + r_, getRemainingBytesCount());
     try {
       reader.read(val);
       r_ += reader.bytes_processed();
