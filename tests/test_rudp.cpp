@@ -5314,4 +5314,76 @@ BOOST_AUTO_TEST_CASE(TestRudpForgedAckLargestAndFutureSolidAckAreClamped) {
   BOOST_TEST(bobL.received[1].data == B("msg2"));
 }
 
+// Regression (M5): updateReceiveBuffer() must clamp windowCapacityBytes to
+// config_.maxReorderBytesPerChannel so a caller cannot advertise a window
+// wider than the receiver's hard reorder ban cap, and passing 0 must restore
+// the configured default capacity.
+BOOST_AUTO_TEST_CASE(TestRudpUpdateReceiveBufferClampsToReorderCapAndResetsOnZero) {
+  minx::RudpConfig aliceCfg;
+  aliceCfg.baseTickInterval = std::chrono::microseconds::zero();
+  aliceCfg.rngSeed = 0xAAB0;
+  TestListener aliceL;
+  Rudp alice(&aliceL, aliceCfg);
+
+  minx::RudpConfig bobCfg;
+  bobCfg.baseTickInterval = std::chrono::microseconds::zero();
+  bobCfg.maxReorderBytesPerChannel = 4000;
+  bobCfg.maxReorderMessagesPerChannel = 64;
+  bobCfg.rngSeed = 0xAAB1;
+  TestListener bobL;
+  Rudp bob(&bobL, bobCfg);
+
+  const SockAddr aA = makeAddr(41010), bA = makeAddr(41011);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 34) != nullptr);
+  alice.flush();
+  wire.deliverAll(now += 5'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 34));
+  BOOST_REQUIRE(bob.isEstablished(aA, 34));
+
+  // Request a window 25x larger than bob's maxReorderBytesPerChannel (4000).
+  bob.updateReceiveBuffer(aA, 34, /*appBufferedBytes=*/0, /*windowCapacity=*/100'000);
+  bob.flush();
+  wire.deliverAll(now += 5'000);
+
+  // Alice pushes 10 x 1000-byte messages; drop the very first packet so all
+  // subsequent packets land in bob's reorder buffer.
+  Bytes chunk(1000, 'X');
+  for (int i = 0; i < 10; ++i) {
+    BOOST_REQUIRE(alice.push(bA, 34, chunk, true));
+  }
+  alice.flush();
+  BOOST_REQUIRE(!wire.queue.empty());
+  wire.queue.erase(wire.queue.begin()); // drop msg 1
+  wire.deliverAll(now += 5'000);
+
+  // Bob must NOT have triggered REORDER_CAP_BREACH because advertised rwnd
+  // stayed clamped to 4000 bytes!
+  BOOST_TEST(bobL.abuses.empty());
+  BOOST_TEST(bob.isEstablished(aA, 34));
+
+  // Now shrink bob's window to 1500, then reset back to 0 (default = 4000)
+  // after delivering everything cleanly.
+  for (int step = 0; step < 5; ++step) {
+    now += 250'000;
+    alice.tick(now);
+    wire.deliverAll(now += 5'000);
+    bob.tick(now);
+    wire.deliverAll(now += 5'000);
+  }
+  BOOST_REQUIRE_EQUAL(bobL.received.size(), 10u);
+
+  bob.updateReceiveBuffer(aA, 34, /*appBufferedBytes=*/0, /*windowCapacity=*/1500);
+  bob.updateReceiveBuffer(aA, 34, /*appBufferedBytes=*/0, /*windowCapacity=*/0);
+  bob.flush();
+  wire.deliverAll(now += 5'000);
+  const auto st = alice.transportStatsFor(bA, 34);
+  BOOST_REQUIRE(st.has_value());
+  BOOST_TEST(st->peerMaxDataBytes >= 14'000u); // 10,000 delivered + 4,000 restored cap
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -668,7 +668,10 @@ void Rudp::updateReceiveBuffer(const SockAddr& peer, uint32_t channel_id,
   cs->rxAppBufferedBytes = appBufferedBytes;
   if (windowCapacityBytes > 0) {
     cs->rxWindowCapacityBytes =
-      std::max<size_t>(windowCapacityBytes, MAX_MESSAGE_SIZE);
+      std::min(std::max<size_t>(windowCapacityBytes, MAX_MESSAGE_SIZE),
+               config_.maxReorderBytesPerChannel);
+  } else {
+    cs->rxWindowCapacityBytes = config_.maxReorderBytesPerChannel;
   }
 
   if (cs->handshakeState == HandshakeState::ESTABLISHED) {
