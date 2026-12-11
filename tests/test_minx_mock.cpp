@@ -656,4 +656,68 @@ BOOST_AUTO_TEST_CASE(TestStdExtensionsBoundsAndNullHandler) {
   BOOST_CHECK_NO_THROW(handler(minx::SockAddr{}, buf));
 }
 
+// Concurrent sends from multiple threads must serialize socket_->async_send_to
+// onto netIOStrand_ safely while netIO is running receives and sends.
+BOOST_AUTO_TEST_CASE(TestConcurrentMultiThreadSend) {
+  MinxMockListener srvListener;
+  std::atomic<int> received{0};
+  srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
+                                  const minx::Bytes&) { ++received; };
+
+  minx::MinxConfig cfg;
+  cfg.trustLoopback = true;
+  minx::Minx server(&srvListener, cfg);
+  minx::IOContext srvNet, srvTask;
+  uint16_t srvPort = server.openSocket(
+    minx::SockAddr(boost::asio::ip::make_address("127.0.0.1"), 0), srvNet,
+    srvTask);
+  BOOST_REQUIRE(srvPort > 0);
+  std::thread srvNetT([&]() { minx::runIOContext(srvNet); });
+  std::thread srvTaskT([&]() { minx::runIOContext(srvTask); });
+
+  MinxMockListener cliListener;
+  minx::Minx client(&cliListener, cfg);
+  minx::IOContext cliNet, cliTask;
+  uint16_t cliPort = client.openSocket(
+    minx::SockAddr(boost::asio::ip::make_address("127.0.0.1"), 0), cliNet,
+    cliTask);
+  BOOST_REQUIRE(cliPort > 0);
+  std::thread cliNetT([&]() { minx::runIOContext(cliNet); });
+  std::thread cliTaskT([&]() { minx::runIOContext(cliTask); });
+
+  const minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), srvPort);
+  constexpr int kThreads = 4;
+  constexpr int kPerThread = 50;
+  std::vector<std::thread> senders;
+  for (int t = 0; t < kThreads; ++t) {
+    senders.emplace_back([&, t]() {
+      const minx::Bytes payload = {static_cast<char>(t), 0x42};
+      for (int i = 0; i < kPerThread; ++i) {
+        client.sendApplication(dst, payload, 0x10);
+      }
+    });
+  }
+  for (auto& t : senders)
+    t.join();
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (received.load() < kThreads * kPerThread &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  BOOST_TEST(received.load() == kThreads * kPerThread);
+
+  client.closeSocket(false);
+  cliNet.stop();
+  cliTask.stop();
+  cliNetT.join();
+  cliTaskT.join();
+
+  server.closeSocket(false);
+  srvNet.stop();
+  srvTask.stop();
+  srvNetT.join();
+  srvTaskT.join();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

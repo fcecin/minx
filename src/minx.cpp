@@ -843,12 +843,21 @@ void Minx::doSocketSend(const SockAddr& addr,
     throw std::runtime_error("no socket");
   }
   ++netIOHandlerCount_;
-  socket_->async_send_to(
-    buf->getAsioBufferToRead(), addr,
-    [this, buf](const boost::system::error_code&, std::size_t) {
+  boost::asio::post(*netIOStrand_, [this, addr, buf]() {
+    if (socketClosing_ || !socket_) {
       this->releaseSendBuffer(buf);
       --netIOHandlerCount_;
-    });
+      return;
+    }
+    socket_->async_send_to(
+      buf->getAsioBufferToRead(), addr,
+      boost::asio::bind_executor(
+        *netIOStrand_,
+        [this, buf](const boost::system::error_code&, std::size_t) {
+          this->releaseSendBuffer(buf);
+          --netIOHandlerCount_;
+        }));
+  });
 }
 
 void Minx::receive() {
