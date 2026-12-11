@@ -31,6 +31,9 @@ void TcpSession::close() {
   sock_.shutdown(tcp::socket::shutdown_both, ec);
   sock_.close(ec);
   LOGDEBUG << "session closed" << VAR(label_);
+  if (auto self = weak_from_this().lock()) {
+    server_.removeSession(self);
+  }
 }
 
 TcpSession::FrameBuf TcpSession::acquireFrame(size_t len) {
@@ -82,10 +85,7 @@ void TcpSession::doWrite() {
       LOGTRACE << "doWrite cb" << SVAR(ec) << VAR(n) << VAR(label_);
       releaseFrame(std::move(frame));
       if (ec) {
-        if (!closed_) {
-          close();
-          server_.removeSession(self);
-        }
+        close();
         return;
       }
       doWrite();
@@ -109,7 +109,6 @@ void TcpSession::readHeader() {
       LOGTRACE << "readHeader cb" << SVAR(ec) << VAR(n) << VAR(label_);
       if (ec) {
         close();
-        server_.removeSession(self);
         return;
       }
       uint16_t len = (static_cast<uint16_t>(headerBuf_[0]) << 8) |
@@ -117,7 +116,6 @@ void TcpSession::readHeader() {
       if (len == 0 || len > maxMsgSize_) {
         LOGDEBUG << "bad frame length" << VAR(len) << VAR(label_);
         close();
-        server_.removeSession(self);
         return;
       }
       readBody(len);
@@ -133,7 +131,6 @@ void TcpSession::readBody(uint16_t len) {
                               << VAR(label_);
                      if (ec) {
                        close();
-                       server_.removeSession(self);
                        return;
                      }
                      server_.handler_.onMessage(self, bodyBuf_.data(), len);
@@ -155,10 +152,11 @@ void TcpServer::stop() {
   boost::system::error_code ec;
   acceptor_.close(ec);
   acceptRetry_.cancel();
-  for (auto& s : sessions_) {
+  auto sessions = std::move(sessions_);
+  sessions_.clear();
+  for (auto& s : sessions) {
     s->close();
   }
-  sessions_.clear();
 }
 
 void TcpServer::accept() {

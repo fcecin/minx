@@ -435,4 +435,45 @@ BOOST_AUTO_TEST_CASE(TestBurstSendFromServer) {
   server.stop();
 }
 
+// Regression (H2): server-initiated session->close() inside onMessage must
+// remove the session from TcpServer::sessions_, fire onDisconnect, and free
+// the maxClients slot immediately.
+BOOST_AUTO_TEST_CASE(TestCloseFromOnMessageRemovesSessionAndFreesSlot) {
+  struct ClosingHandler : SpyHandler {
+    void onMessage(const minx::TcpSessionPtr& session, const uint8_t* data,
+                   size_t len) override {
+      SpyHandler::onMessage(session, data, len);
+      session->close();
+    }
+  };
+
+  asio::io_context io;
+  ClosingHandler handler;
+  minx::TcpServer server(io, anyEp(), handler, TEST_MAX_MSG_SIZE,
+                         /*maxClients=*/1);
+  auto port = server.port();
+
+  TestTcpClient c1(io);
+  c1.connect(port);
+  pollUntil(io, [&]() { return handler.connects == 1; });
+  BOOST_REQUIRE_EQUAL(server.clientCount(), 1u);
+
+  // c1 triggers server-initiated close() inside onMessage while keeping its
+  // own socket handle open.
+  c1.sendMsg("kick-me");
+  pollUntil(io, [&]() { return handler.messages == 1; });
+  BOOST_CHECK_EQUAL(server.clientCount(), 0u);
+  BOOST_CHECK_EQUAL(handler.disconnects.load(), 1);
+
+  // With maxClients == 1, a second client must now be accepted cleanly.
+  TestTcpClient c2(io);
+  c2.connect(port);
+  pollUntil(io, [&]() { return handler.connects == 2; });
+  BOOST_CHECK_EQUAL(server.clientCount(), 1u);
+
+  c1.close();
+  c2.close();
+  server.stop();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
