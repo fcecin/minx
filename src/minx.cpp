@@ -701,13 +701,18 @@ bool Minx::checkPoWEngine(const Hash& key) {
 
 bool Minx::destroyPoWEngine(const Hash& key) {
   LOGTRACE << "destroyPoWEngine" << VAR(key);
-  std::lock_guard lock(enginesMutex_);
-  auto it = engines_.find(key);
-  if (it == engines_.end()) {
-    LOGTRACE << "destroyPoWEngine not found" << VAR(key);
-    return false;
+  std::shared_ptr<PoWEngine> engine;
+  {
+    std::lock_guard lock(enginesMutex_);
+    auto it = engines_.find(key);
+    if (it == engines_.end()) {
+      LOGTRACE << "destroyPoWEngine not found" << VAR(key);
+      return false;
+    }
+    engine = std::move(it->second);
+    engines_.erase(it);
   }
-  engines_.erase(it);
+  engine->stop();
   return true;
 }
 
@@ -1220,9 +1225,6 @@ void Minx::workerLoop() {
       LOGTRACE << "workerLoop initialize engine"
                << VAR(config_.randomXInitThreads) << VAR(engine_ptr->getKey());
       engine_ptr->initialize(config_.randomXInitThreads);
-    } else {
-      LOGERROR << "workerLoop null PoWEngine";
-      throw std::runtime_error("missing PoWEngine to initialize");
     }
   }
   LOGTRACE << "workerLoop done";
