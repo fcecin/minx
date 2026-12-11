@@ -141,7 +141,12 @@ public:
              const std::chrono::steady_clock::time_point* clock = nullptr) {
     auto now = (clock) ? *clock : std::chrono::steady_clock::now();
     std::lock_guard lock(mutex_);
-    if (now - lastRotation_ > rotationInterval_) {
+    if (now - lastRotation_ >= rotationInterval_ * 2) {
+      buckets_[0]->reset();
+      buckets_[1]->reset();
+      currentIndex_ = 0;
+      lastRotation_ = now;
+    } else if (now - lastRotation_ > rotationInterval_) {
       currentIndex_ = !currentIndex_;
       buckets_[currentIndex_]->reset();
       lastRotation_ = now;
@@ -202,7 +207,7 @@ public:
     if (bucket.is_v6()) {
       const auto bytes = bucket.to_v6().to_bytes();
       uint64_t prefix = 0;
-      memcpy(&prefix, bytes.data(), 8);
+      std::memcpy(&prefix, bytes.data(), 8);
       return ipv6_.get(prefix);
     }
     return false;
@@ -220,7 +225,7 @@ public:
     } else if (bucket.is_v6()) {
       const auto bytes = bucket.to_v6().to_bytes();
       uint64_t prefix = 0;
-      memcpy(&prefix, bytes.data(), 8);
+      std::memcpy(&prefix, bytes.data(), 8);
       ipv6_.put(prefix);
     }
   }

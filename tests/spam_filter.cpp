@@ -225,4 +225,16 @@ BOOST_AUTO_TEST_CASE(TestBucketCacheAndIPFilterExpireOnIdle) {
              "IPFilter ban must expire without further reportIP() calls");
 }
 
+// Regression: an idle gap >= 2 * rotationInterval must clear both buckets
+// instead of leaving stale counts in the older bucket for another window.
+BOOST_AUTO_TEST_CASE(TestLongIdleClearsBothBuckets) {
+  const std::string ip = "10.0.0.42";
+  spam(ip, PASSING_CAPACITY + 5);
+  BOOST_TEST(check(ip) == true);
+
+  advanceTime(ROTATION_SEC * 3);
+  BOOST_TEST(check(ip) == false,
+             "Stale counts must be cleared after >= 2 rotation intervals");
+}
+
 BOOST_AUTO_TEST_SUITE_END()
