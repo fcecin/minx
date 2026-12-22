@@ -343,7 +343,8 @@ struct ChannelMetrics {
   channel.
 - `memoryByteSeconds` is the cumulative integral of "current buffer
   bytes × elapsed seconds." Buffers counted: reorder buffer, send
-  buffer, preEstablished queue, pending unreliable. Updated lazily
+  buffer, preEstablished queue, pending unreliable, and the bytes that a
+  `RudpStream` holds and its reader did not take. Updated lazily
   on each pulse and once at destruction; reads in between can lag
   by up to one pulse interval.
 - `openedAtUs` is the application-wall-clock value at the

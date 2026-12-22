@@ -431,8 +431,12 @@ private:
     LOST,
   };
 
+  // The content of a message that waits in sendBuf or reorderBuf. Bytes has its
+  // full 1280 bytes inside, so a small message must not wait in one.
+  using StoredMessage = std::vector<char>;
+
   struct OutboundMessage {
-    Bytes payload;
+    StoredMessage payload;
     uint64_t endByteOffset = 0; // cumulative reliable payload byte offset
     MsgState state = MsgState::UNSENT;
     uint16_t inFlightCount = 0;
@@ -557,7 +561,7 @@ private:
 
     // Inbound ordering & receiver flow control
     uint32_t solidAck = 0;
-    std::map<uint32_t, Bytes> reorderBuf;
+    std::map<uint32_t, StoredMessage> reorderBuf;
     size_t reorderBytes = 0;
     uint64_t rxBytesDelivered = 0;
     uint64_t rxAppBufferedBytes = 0;

@@ -130,11 +130,11 @@ static std::optional<std::span<const uint8_t>> verifyCrc32cTrailer(
   return std::span<const uint8_t>(data, bodyLen);
 }
 
-static Bytes readSliceBytes(ConstBuffer& buf, size_t len) {
+static std::vector<char> readSliceBytes(ConstBuffer& buf, size_t len) {
   const size_t start = buf.getReadPos();
   const auto backing = buf.getBackingSpan();
   const char* first = reinterpret_cast<const char*>(backing.data() + start);
-  Bytes result(first, first + len);
+  std::vector<char> result(first, first + len);
   buf.setReadPos(start + len);
   return result;
 }
@@ -483,7 +483,7 @@ void Rudp::reportAbuse(const SockAddr& peer, uint32_t channel_id,
 
 size_t Rudp::channelBufferBytes(const ChannelState& cs) const {
   return cs.reorderBytes + cs.pendingUnreliable.size() + cs.sendBufBytes +
-         cs.preEstablishedBytes;
+         cs.preEstablishedBytes + cs.rxAppBufferedBytes;
 }
 
 void Rudp::updateMemoryIntegral(ChannelState& cs) {
@@ -1365,7 +1365,7 @@ bool Rudp::push(const SockAddr& peer, uint32_t channel_id, const Bytes& msg,
   const uint32_t id = cs->nextSeq++;
   cs->nextDataByteOffset += msg.size();
   OutboundMessage om;
-  om.payload = msg;
+  om.payload.assign(msg.begin(), msg.end());
   om.endByteOffset = cs->nextDataByteOffset;
   om.state = MsgState::UNSENT;
   om.inFlightCount = 0;
@@ -2134,7 +2134,7 @@ void Rudp::promoteToEstablished(const SockAddr& peer, uint32_t channel_id,
     cs.nextDataByteOffset += msg.size();
     OutboundMessage om;
     om.endByteOffset = cs.nextDataByteOffset;
-    om.payload = std::move(msg);
+    om.payload.assign(msg.begin(), msg.end());
     om.state = MsgState::UNSENT;
     om.inFlightCount = 0;
     cs.sendBufBytes += om.payload.size();
@@ -2523,7 +2523,7 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
       LOGDEBUG << "drop: truncated reliable msg body";
       return;
     }
-    Bytes msgBytes = readSliceBytes(buf, len);
+    StoredMessage msgBytes = readSliceBytes(buf, len);
 
     if (msg_id <= cs->solidAck) {
       continue;
@@ -2604,7 +2604,7 @@ void Rudp::deliverInOrder(const SockAddr& peer, uint32_t channel_id,
       break;
 
     const uint32_t seq = it->first;
-    Bytes msg = std::move(it->second);
+    const Bytes msg(it->second.begin(), it->second.end());
     const size_t msgLen = msg.size();
     cs.reorderBytes -= msgLen;
     cs.solidAck = seq;

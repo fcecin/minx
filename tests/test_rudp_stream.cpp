@@ -1769,4 +1769,49 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamCircularRingSmallMessagesAndWraparound) {
   BOOST_TEST(stream->inboundCapacity() == 0u);
 }
 
+// The bytes that a stream holds because nobody reads it are memory of its
+// channel, so the memory integral counts them.
+BOOST_AUTO_TEST_CASE(TestRudpStreamUnreadBytesCountAsMemory) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::microseconds::zero();
+  cfg.rngSeed = 0xA3E01;
+  StreamSideListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xA3E02;
+  StreamSideListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(11250), bA = makeAddr(11251);
+  StreamWire wire(alice, aliceL, bob, bobL, aA, bA);
+  boost::asio::io_context io;
+  auto aliceStream = std::make_shared<RudpStream>(io.get_executor());
+  auto bobStream = std::make_shared<RudpStream>(io.get_executor());
+  wire.bindStreams(aliceStream, bobStream, 1);
+  uint64_t now = 1000;
+  establish(io, alice, bob, wire, now, aA, 1);
+
+  // Bob reads nothing.
+  const std::vector<char> data(5000, 'x');
+  boost::asio::async_write(*aliceStream, boost::asio::buffer(data),
+                           [](const boost::system::error_code&, std::size_t) {});
+  for (int i = 0; i < 20; ++i) {
+    now += 1000;
+    alice.tick(now);
+    wire.deliverAll(now);
+    bob.tick(now);
+    wire.deliverAll(now);
+    drainAsio(io);
+  }
+  const size_t held = bobStream->available();
+  BOOST_REQUIRE(held >= data.size());
+
+  const auto before = bob.metricsFor(aA, 1);
+  BOOST_REQUIRE(before.has_value());
+  now += 10'000'000;
+  bob.tick(now);
+  const auto after = bob.metricsFor(aA, 1);
+  BOOST_REQUIRE(after.has_value());
+  BOOST_TEST(after->memoryByteSeconds - before->memoryByteSeconds >= held * 10 - 1);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
