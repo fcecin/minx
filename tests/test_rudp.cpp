@@ -5685,6 +5685,55 @@ BOOST_AUTO_TEST_CASE(TestRudpThreeWaySpoofedOpenFloodDoesNotAllocateOrReflect) {
   BOOST_TEST(bob.pendingOpenCount() == 0u);
 }
 
+// One sender cannot push the open of another one out of the table. Its address
+// block gets at most 128 places of a bucket, so the buckets do not turn.
+BOOST_AUTO_TEST_CASE(TestRudpOneBlockDoesNotPushOutOtherOpens) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.rngSeed = 0x3C01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3C02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41221), bA = makeAddr(41222);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_REQUIRE(aliceL.registerChannel(alice, bA, 89) != nullptr);
+  alice.flush();
+  wire.deliverN(1, now += 5'000);   // Bob gets the open, and answers
+  wire.deliverN(1, now);            // Alice gets the answer, and confirms
+  BOOST_REQUIRE(alice.isEstablished(bA, 89));
+  BOOST_REQUIRE_EQUAL(wire.queue.size(), 1u);
+
+  // Before the confirmation gets to Bob, one address sends 5,000 opens.
+  const SockAddr flooder(boost::asio::ip::make_address("203.0.113.5"), 4000);
+  for (uint32_t i = 0; i < 5000; ++i) {
+    minx::Bytes body;
+    body.resize(body.max_size());
+    minx::Buffer fb(body);
+    fb.put<uint32_t>(i + 1);
+    fb.put<uint8_t>(Rudp::HS_OPEN);
+    fb.put<uint64_t>(0x200000000ULL + i);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(0xFFFFFFFFu);
+    fb.put<uint32_t>(2 * 1024 * 1024);
+    fb.put<uint16_t>(1024);
+    fb.put<uint16_t>(0);
+    body.resize(fb.getSize());
+    appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, body);
+    bob.onPacket(flooder, Rudp::KEY_V1_HANDSHAKE, body, now);
+  }
+  BOOST_TEST(bob.pendingOpenCount() <= 129u);   // 128 of the block, and Alice
+
+  wire.deliverN(1, now += 5'000);   // the confirmation of Alice
+  BOOST_TEST(bob.isEstablished(aA, 89));
+}
+
 // Regression (Fable #3): an idle 3-way open (no client data pushed yet) whose
 // Leg 3 confirm packet is dropped on the wire must recover automatically via
 // PTO retransmission of the ack-eliciting confirm probe.

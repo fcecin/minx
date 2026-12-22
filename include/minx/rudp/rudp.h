@@ -620,6 +620,9 @@ private:
   // ChannelState, calling onAccept(), or reflecting data until Leg 3 (a
   // CHANNEL packet carrying sessionToken) proves return-routability.
   static constexpr size_t PENDING_OPEN_BUCKET_CAP = 1024;
+  // The most places of one address block (a /24 or a /56) in the current
+  // bucket, so one sender cannot push out the opens of everybody else.
+  static constexpr size_t PENDING_OPEN_BLOCK_CAP = 128;
   static constexpr uint64_t PENDING_OPEN_TTL_US = 5'000'000ULL;
 
   struct PendingOpenKey {
@@ -692,6 +695,8 @@ private:
                             uint64_t nonceLocal);
   void putPendingOpen(const SockAddr& peer, uint32_t channel_id,
                       uint64_t sessionToken, const PendingOpen& po);
+  bool pendingBlockFull(const SockAddr& peer) const;
+  void releasePendingBlock(const SockAddr& peer);
   std::optional<PendingOpen> takePendingOpen(const SockAddr& peer,
                                              uint32_t channel_id,
                                              uint64_t sessionToken);
@@ -788,6 +793,8 @@ private:
   std::map<SockAddr, PeerState> peers_;
   std::map<PendingOpenKey, PendingOpen> pendingOpensCur_;
   std::map<PendingOpenKey, PendingOpen> pendingOpensPrev_;
+  // How many entries of pendingOpensCur_ each address block has.
+  std::map<IPAddr, size_t> pendingBlocks_;
   uint64_t pendingOpenFlipUs_ = 0;
   std::multimap<uint64_t, CloseAgain> closesAgain_; // by the time when due
   Listener* listener_; // mandatory, asserted non-null at construction

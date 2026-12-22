@@ -17,7 +17,7 @@ connectionless UDP substrate and adds:
   invokes `onAccept`, tears down an existing session on peer restart, or
   reflects outbound data. Unauthenticated `HS_OPEN`s are absorbed in a
   bounded flipping double-bucket `PendingOpen` cache (2 × 1,024 = 2,048
-  max, 5 s bucket TTL). For client-first protocols, Leg 3 piggybacks on
+  max, at most 128 of one address block in a bucket, 5 s bucket TTL). For client-first protocols, Leg 3 piggybacks on
   the first data packet (zero extra RTT); for idle opens, an
   ack-eliciting confirm probe ensures PTO recovery if Leg 3 is lost.
 - A reliable in-order message stream per channel backed by QUIC RFC 9002–

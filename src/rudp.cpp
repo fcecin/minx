@@ -1764,10 +1764,12 @@ void Rudp::maybeFlipPendingOpens() {
   if (elapsed >= 2 * PENDING_OPEN_TTL_US) {
     pendingOpensCur_.clear();
     pendingOpensPrev_.clear();
+    pendingBlocks_.clear();
     pendingOpenFlipUs_ = currentTimeUs_;
   } else if (elapsed >= PENDING_OPEN_TTL_US) {
     pendingOpensPrev_ = std::move(pendingOpensCur_);
     pendingOpensCur_.clear();
+    pendingBlocks_.clear();
     pendingOpenFlipUs_ = currentTimeUs_;
   }
 }
@@ -1796,19 +1798,21 @@ std::optional<uint64_t> Rudp::findPendingNonceLocal(
 
 void Rudp::erasePendingOpensFor(const SockAddr& peer, uint32_t channel_id,
                                 uint64_t nonceLocal) {
-  auto sweep = [&](std::map<PendingOpenKey, PendingOpen>& bucket) {
+  auto sweep = [&](std::map<PendingOpenKey, PendingOpen>& bucket, bool current) {
     for (auto it = bucket.lower_bound(PendingOpenKey{peer, channel_id, 0});
          it != bucket.end() && it->first.peer == peer &&
          it->first.channelId == channel_id;) {
       if (it->second.nonceLocal == nonceLocal) {
         it = bucket.erase(it);
+        if (current)
+          releasePendingBlock(peer);
       } else {
         ++it;
       }
     }
   };
-  sweep(pendingOpensCur_);
-  sweep(pendingOpensPrev_);
+  sweep(pendingOpensCur_, true);
+  sweep(pendingOpensPrev_, false);
 }
 
 void Rudp::putPendingOpen(const SockAddr& peer, uint32_t channel_id,
@@ -1817,9 +1821,26 @@ void Rudp::putPendingOpen(const SockAddr& peer, uint32_t channel_id,
   if (pendingOpensCur_.size() >= PENDING_OPEN_BUCKET_CAP) {
     pendingOpensPrev_ = std::move(pendingOpensCur_);
     pendingOpensCur_.clear();
+    pendingBlocks_.clear();
     pendingOpenFlipUs_ = currentTimeUs_;
   }
-  pendingOpensCur_[PendingOpenKey{peer, channel_id, sessionToken}] = po;
+  if (pendingOpensCur_
+        .insert_or_assign(PendingOpenKey{peer, channel_id, sessionToken}, po)
+        .second)
+    ++pendingBlocks_[getAddressPrefix(peer.address())];
+}
+
+bool Rudp::pendingBlockFull(const SockAddr& peer) const {
+  if (isLoopback(peer.address()))
+    return false;
+  auto it = pendingBlocks_.find(getAddressPrefix(peer.address()));
+  return it != pendingBlocks_.end() && it->second >= PENDING_OPEN_BLOCK_CAP;
+}
+
+void Rudp::releasePendingBlock(const SockAddr& peer) {
+  auto it = pendingBlocks_.find(getAddressPrefix(peer.address()));
+  if (it != pendingBlocks_.end() && --it->second == 0)
+    pendingBlocks_.erase(it);
 }
 
 std::optional<Rudp::PendingOpen>
@@ -1830,6 +1851,7 @@ Rudp::takePendingOpen(const SockAddr& peer, uint32_t channel_id,
   if (auto it = pendingOpensCur_.find(key); it != pendingOpensCur_.end()) {
     PendingOpen po = it->second;
     pendingOpensCur_.erase(it);
+    releasePendingBlock(peer);
     return po;
   }
   if (auto it = pendingOpensPrev_.find(key); it != pendingOpensPrev_.end()) {
@@ -2086,6 +2108,15 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
                (cs && deriveSessionToken(nonce, po.nonceLocal) == cs->sessionToken));
     }
     const uint64_t token = deriveSessionToken(po.nonceRemote, po.nonceLocal);
+    // A repeated open keeps its place and gets its answer. A new one of a full
+    // block gets none.
+    const PendingOpenKey key{peer, channel_id, token};
+    if (!pendingOpensCur_.count(key) && !pendingOpensPrev_.count(key) &&
+        pendingBlockFull(peer)) {
+      LOGDEBUG << "drop: too many pending opens of one address block"
+               << SVAR(peer);
+      return;
+    }
     po.peerRate = peerRate;
     po.peerBurst = peerBurst;
     po.peerInitMaxData = peerInitMaxData;
