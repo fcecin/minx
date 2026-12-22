@@ -176,10 +176,20 @@ uint16_t Minx::openSocket(const SockAddr& sockAddr, IOContext& netIO,
     LOGDEBUG << "openSocket buffer sizes BEFORE:" << VAR(rBefore)
              << VAR(sBefore);
 
-    int targetSize = 1 << 24;
-    socket_->set_option(
-      boost::asio::socket_base::receive_buffer_size(targetSize));
-    socket_->set_option(boost::asio::socket_base::send_buffer_size(targetSize));
+    // Linux takes a size over its limit and uses the limit. macOS and the BSDs
+    // refuse it (ENOBUFS), so go down to a size that they take. If they take
+    // none, the socket keeps its own sizes, and works.
+    boost::system::error_code bec;
+    for (int size = 1 << 24; size >= 1 << 18; size /= 2) {
+      socket_->set_option(
+        boost::asio::socket_base::receive_buffer_size(size), bec);
+      if (!bec) break;
+    }
+    for (int size = 1 << 24; size >= 1 << 18; size /= 2) {
+      socket_->set_option(
+        boost::asio::socket_base::send_buffer_size(size), bec);
+      if (!bec) break;
+    }
 
     socket_->get_option(rBuf);
     socket_->get_option(sBuf);
