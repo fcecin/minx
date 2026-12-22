@@ -211,6 +211,7 @@ public:
     HS_OPEN = 0x00,
     HS_ACCEPT = 0x01,
     HS_CLOSE = 0x02, // teardown hint, sent three times and never acked
+    HS_RESET = 0x03, // "I do not know this channel", the answer to a probe
   };
 
   // -----------------------------------------------------------------------
@@ -253,7 +254,7 @@ public:
     HANDSHAKE_FAILED = 2, // sent OPEN, never got ACCEPT
     REORDER_BREACH = 3,   // reorder buffer cap breached (resource attack)
     PEER_CLOSED = 4,      // peer sent HS_CLOSE
-    PEER_RESTART = 5,     // peer reset its end (different nonce on est. ch.)
+    PEER_RESTART = 5,     // peer lost its end (a new open, or HS_RESET)
     SEQNO_EXHAUSTED = 6,  // msg_id or pkt_num near 32-bit limit; reopen
   };
 
@@ -696,7 +697,8 @@ private:
                           ChannelState& cs);
   void emitHandshakeCloseRaw(const SockAddr& peer, uint32_t channel_id,
                              uint64_t sessionToken,
-                             ChannelState* cs = nullptr);
+                             ChannelState* cs = nullptr,
+                             HandshakeKind kind = HS_CLOSE);
 
   // Bounded 3-way PendingOpen double-bucket helpers
   void maybeFlipPendingOpens();

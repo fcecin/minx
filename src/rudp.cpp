@@ -1974,7 +1974,7 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
   const uint32_t channel_id = buf.get<uint32_t>();
   const uint8_t kind = buf.get<uint8_t>();
 
-  if (kind == HS_CLOSE) {
+  if (kind == HS_CLOSE || kind == HS_RESET) {
     if (body.size() < HANDSHAKE_CLOSE_BODY_SIZE) {
       LOGDEBUG << "drop: HS_CLOSE packet too short" << VAR(body.size());
       reportAbuse(peer, channel_id, AbuseSignal::TRUNCATED_PACKET);
@@ -2009,13 +2009,17 @@ void Rudp::handleHandshakePacket(const SockAddr& peer,
                   AbuseSignal::FORGED_SESSION_TOKEN_HS_CLOSE);
       return;
     }
-    LOGTRACE << "received HS_CLOSE, tearing down channel" << VAR(channel_id);
+    // A reset is no clean end: the peer lost the channel, and maybe data.
+    const CloseReason reason =
+      (kind == HS_RESET) ? CloseReason::PEER_RESTART : CloseReason::PEER_CLOSED;
+    LOGTRACE << "received HS_CLOSE, tearing down channel" << VAR(channel_id)
+             << VAR(reason);
     if (dispatchDepth_ > 0) {
       cs->handshakeState = HandshakeState::CLOSED;
-      cs->closeReason = CloseReason::PEER_CLOSED;
+      cs->closeReason = reason;
       return;
     }
-    eraseAndNotifyChannel(peer, channel_id, CloseReason::PEER_CLOSED);
+    eraseAndNotifyChannel(peer, channel_id, reason);
     return;
   }
 
@@ -2263,6 +2267,11 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
     }
     if (!cs) {
       LOGTRACE << "drop: channel packet for unknown channel" << VAR(channel_id);
+      // The sender can have a channel that a restart ended here. Its probe asks
+      // if we are there, so only a probe gets an answer.
+      if (dispatchDepth_ == 0 && (flags & FLAG_PROBE))
+        emitHandshakeCloseRaw(peer, channel_id, session_token, nullptr,
+                              HS_RESET);
       reportAbuse(peer, channel_id, AbuseSignal::STRAY_CHANNEL_PACKET);
       return;
     }
@@ -2766,17 +2775,19 @@ void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
 }
 
 void Rudp::emitHandshakeCloseRaw(const SockAddr& peer, uint32_t channel_id,
-                                 uint64_t sessionToken, ChannelState* cs) {
+                                 uint64_t sessionToken, ChannelState* cs,
+                                 HandshakeKind kind) {
   Bytes pkt;
   pkt.resize(pkt.max_size());
   Buffer buf(pkt);
   buf.put<uint64_t>(KEY_V1_HANDSHAKE);
   buf.put<uint32_t>(channel_id);
-  buf.put<uint8_t>(static_cast<uint8_t>(HS_CLOSE));
+  buf.put<uint8_t>(static_cast<uint8_t>(kind));
   buf.put<uint64_t>(sessionToken);
   pkt.resize(buf.getSize());
   appendCrc32cTrailer(pkt);
-  LOGTRACE << "emit HS_CLOSE" << VAR(channel_id) << VAR(pkt.size());
+  LOGTRACE << "emit HS_CLOSE" << VAR(channel_id)
+           << VAR(static_cast<int>(kind)) << VAR(pkt.size());
   if (cs) {
     cs->metrics.bytesSent += pkt.size();
   }

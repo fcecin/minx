@@ -945,6 +945,97 @@ BOOST_AUTO_TEST_CASE(TestRudpChannelInactivityGC) {
   BOOST_TEST(bob.channelCount(aA) == 0u);
 }
 
+// A peer that lost the channel (a restart) answers the probe for it. The sender
+// ends its side at once, and not as a clean close.
+BOOST_AUTO_TEST_CASE(TestRudpAPeerThatLostTheChannelResetsIt) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.rngSeed = 0x5E7A1;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x5E7A2;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(9960), bA = makeAddr(9961);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 0;
+  auto h = aliceL.registerChannel(alice, bA, 1);
+  aliceL.push(alice, bA, 1, B("hi"), true);
+  auto run = [&](uint64_t us) {
+    for (const uint64_t end = now + us; now < end; now += 10'000) {
+      alice.tick(now);
+      bob.tick(now);
+      wire.deliverAll(now);
+    }
+  };
+  run(100'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+  BOOST_REQUIRE(bob.isEstablished(aA, 1));
+
+  // gc() makes bob forget the channel with no word, as a restart does.
+  BOOST_REQUIRE_EQUAL(bob.gc(std::chrono::microseconds(1)), 1u);
+  BOOST_REQUIRE(alice.push(bA, 1, B("still there?"), true));
+  run(2'000'000);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+  BOOST_REQUIRE(h->closedReason.has_value());
+  BOOST_TEST(static_cast<int>(*h->closedReason) ==
+             static_cast<int>(Rudp::CloseReason::PEER_RESTART));
+}
+
+// Only the token of the channel resets it. A packet for an unknown channel that is
+// no probe gets no answer, so the data on its way at a close makes no traffic.
+BOOST_AUTO_TEST_CASE(TestRudpAResetNeedsTheTokenAndAProbe) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.rngSeed = 0x5E7A3;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x5E7A4;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(9962), bA = makeAddr(9963);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 0;
+  auto h = aliceL.registerChannel(alice, bA, 1);
+  aliceL.push(alice, bA, 1, B("hi"), true);
+  for (; now < 100'000; now += 10'000) {
+    alice.tick(now);
+    bob.tick(now);
+    wire.deliverAll(now);
+  }
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+
+  const auto reset = [&](uint64_t token) {
+    Bytes pkt;
+    pkt.resize(pkt.max_size());
+    minx::Buffer buf(pkt);
+    buf.put<uint32_t>(1);
+    buf.put<uint8_t>(static_cast<uint8_t>(Rudp::HS_RESET));
+    buf.put<uint64_t>(token);
+    pkt.resize(buf.getSize());
+    appendCrcTrailer(Rudp::KEY_V1_HANDSHAKE, pkt);
+    alice.onPacket(bA, Rudp::KEY_V1_HANDSHAKE, pkt, now);
+  };
+  reset(alice.sessionToken(bA, 1) ^ 1);
+  BOOST_TEST(alice.isEstablished(bA, 1));
+
+  // Data, and no probe, for a channel that bob does not have.
+  BOOST_REQUIRE_EQUAL(bob.gc(std::chrono::microseconds(1)), 1u);
+  wire.clearQueue();
+  BOOST_REQUIRE(alice.push(bA, 1, B("late"), true));
+  alice.flush();
+  wire.deliverAll(now);
+  BOOST_TEST(alice.isEstablished(bA, 1));
+  BOOST_TEST(!h->closedReason.has_value());
+
+  reset(alice.sessionToken(bA, 1));
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+}
+
 // ---------------------------------------------------------------------------
 // 12a2. setChannelPersistent exempts a channel from idle GC.
 //
