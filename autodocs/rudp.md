@@ -414,6 +414,9 @@ void tick(uint64_t now_us);
 
 Advance time. Run handshake retries, idle GC, then a pulse.
 
+Idle GC sends HS_CLOSE for a channel that this side opened, because
+the idle time of the peer can be longer.
+
 ```cpp
 void onPacket(const SockAddr& peer, uint64_t key,
               const Bytes& payload, uint64_t now_us);

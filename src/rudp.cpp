@@ -1579,6 +1579,12 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
     }
 
     if (drop) {
+      // The peer can have a longer idle time, so the side that opened the
+      // channel tells it. The accepting side does not, because an opener reads
+      // HS_CLOSE as the clean end of the data.
+      if (dropReason == CloseReason::IDLE && cs->weInitiated &&
+          cs->handshakeState == HandshakeState::ESTABLISHED)
+        emitHandshakeClose(peerAddr, channel_id, *cs);
       eraseAndNotifyChannel(peerAddr, channel_id, dropReason);
     }
   }

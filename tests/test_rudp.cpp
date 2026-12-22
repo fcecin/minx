@@ -996,6 +996,44 @@ BOOST_AUTO_TEST_CASE(TestRudpPersistentChannelSurvivesIdleGC) {
   BOOST_TEST(alice.channelCount(bA) == 0u);
 }
 
+// The side that opened a channel tells the peer when it drops it for silence.
+// A peer with a longer idle time does not keep a dead channel then.
+BOOST_AUTO_TEST_CASE(TestRudpIdleOpenerTellsThePeer) {
+  minx::RudpConfig cfg;
+  cfg.channelInactivityTimeout = std::chrono::milliseconds(100);
+  cfg.rngSeed = 0x1D1E1;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.channelInactivityTimeout = std::chrono::seconds(10);
+  cfg.rngSeed = 0x1D1E2;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(9940), bA = makeAddr(9941);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 0;
+  aliceL.push(alice, bA, 1, B("hi"), true);
+  alice.tick(now);
+  wire.deliverAll();
+  wire.deliverAll();
+  alice.tick(now);
+  wire.deliverAll();
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+  BOOST_REQUIRE(bob.isEstablished(aA, 1));
+  auto bobH = bobL.handler(aA, 1);
+  BOOST_REQUIRE(bobH);
+
+  now += 200'000;
+  alice.tick(now);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+  wire.deliverAll(now);
+  BOOST_TEST(bob.channelCount(aA) == 0u);
+  BOOST_REQUIRE(bobH->closedReason.has_value());
+  BOOST_TEST(static_cast<int>(*bobH->closedReason) ==
+             static_cast<int>(Rudp::CloseReason::PEER_CLOSED));
+}
+
 // ---------------------------------------------------------------------------
 // 12b. close() — local teardown verb, drops channel state immediately.
 //
