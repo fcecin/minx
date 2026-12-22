@@ -803,6 +803,19 @@ BOOST_AUTO_TEST_CASE(TestCloseSocketHasNoFixedPause) {
               std::chrono::milliseconds(250)));
 }
 
+// The owner can stop its contexts before it closes the socket, or destroys the node.
+BOOST_AUTO_TEST_CASE(TestCloseSocketOnStoppedContexts) {
+  MinxMockListener listener;
+  minx::IOContext net, task;
+  minx::Minx node(&listener, minx::MinxConfig{.trustLoopback = true});
+  const minx::SockAddr any(boost::asio::ip::make_address("127.0.0.1"), 0);
+  BOOST_REQUIRE(node.openSocket(any, net, task) > 0);
+  net.stop();
+  task.stop();
+  node.closeSocket(true);
+  BOOST_TEST(node.openSocket(any, net, task) > 0);
+}
+
 // Regression: calling closeSocket() while no socket is open must not leave
 // socketClosing_ stuck true and silently break a subsequent openSocket().
 BOOST_AUTO_TEST_CASE(TestCloseSocketWhenClosedAllowsReopen) {

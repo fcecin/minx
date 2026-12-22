@@ -242,6 +242,8 @@ static void joinHandlers(const std::atomic<uint64_t>& count, IOContext* toPoll) 
        pause = std::min<std::chrono::microseconds>(pause * 2, 10ms)) {
     if (toPoll) {
       try {
+        // A stopped context runs nothing, and the wait would never end.
+        if (toPoll->stopped()) toPoll->restart();
         toPoll->poll();
       } catch (...) {
       }
