@@ -1240,6 +1240,74 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamShutdownDefersCloseUntilDrain) {
              static_cast<int>(Rudp::CloseReason::PEER_CLOSED));
 }
 
+// An aborted end: the peer reads all bytes, and then an error and not eof. This holds
+// too when the first HS_RESET is lost and a copy ends the channel.
+BOOST_AUTO_TEST_CASE(TestRudpStreamAbortIsNoEof) {
+  for (const bool lost : {false, true}) {
+    minx::RudpConfig cfg;
+    cfg.baseTickInterval = std::chrono::microseconds::zero();
+    cfg.rngSeed = 0xA2FCE;
+    StreamSideListener aliceL;
+    Rudp alice(&aliceL, cfg);
+    cfg.rngSeed = 0xCFB;
+    StreamSideListener bobL;
+    Rudp bob(&bobL, cfg);
+    SockAddr aA = makeAddr(11242), bA = makeAddr(11243);
+    StreamWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+    boost::asio::io_context io;
+    auto aliceStream = std::make_shared<RudpStream>(io.get_executor());
+    auto bobStream = std::make_shared<RudpStream>(io.get_executor());
+    wire.bindStreams(aliceStream, bobStream, 1);
+    uint64_t now = 1000;
+    establish(io, alice, bob, wire, now, aA, 1);
+    BOOST_REQUIRE(alice.isEstablished(bA, 1));
+
+    std::string got;
+    boost::system::error_code endEc;
+    std::array<char, 64> rdbuf{};
+    std::function<void()> readMore = [&] {
+      bobStream->async_read_some(
+        boost::asio::buffer(rdbuf),
+        [&](boost::system::error_code ec, std::size_t n) {
+          if (ec) { endEc = ec; return; }
+          got.append(rdbuf.data(), n);
+          readMore();
+        });
+    };
+    readMore();
+
+    const std::string part = "a part";
+    aliceStream->async_write_some(boost::asio::buffer(part),
+                                  [](boost::system::error_code, std::size_t) {});
+    aliceStream->shutdown(std::chrono::seconds(1), Rudp::CloseReason::ABORTED);
+    size_t resets = 0;
+    aliceL.sink = [&, send = aliceL.sink](const SockAddr& peer, const Bytes& bytes) {
+      // [8 key][4 channel][1 kind][8 token][4 crc]
+      const bool reset = bytes.size() == 25 && bytes[12] == 0x03;
+      if (reset && ++resets == 1 && lost) return;
+      send(peer, bytes);
+    };
+    for (int i = 0; i < 100 && alice.channelCount(bA) > 0; ++i) {
+      step(io, alice, bob, wire, now);
+      now += 1000;
+    }
+    BOOST_REQUIRE(alice.channelCount(bA) == 0u);
+    BOOST_REQUIRE_EQUAL(resets, 1u);
+    if (lost) {
+      BOOST_TEST(bob.isEstablished(aA, 1));
+      now += 250'000;
+      for (int i = 0; i < 3; ++i) step(io, alice, bob, wire, now);
+    }
+
+    BOOST_TEST(got == part);
+    BOOST_TEST((endEc == boost::asio::error::operation_aborted));
+    BOOST_REQUIRE(bobStream->getCloseReason().has_value());
+    BOOST_TEST(static_cast<int>(*bobStream->getCloseReason()) ==
+               static_cast<int>(Rudp::CloseReason::PEER_RESTART));
+  }
+}
+
 BOOST_AUTO_TEST_CASE(TestRudpStreamShutdownLetsInFlightWriteFinish) {
   minx::RudpConfig cfg;
   cfg.baseTickInterval = std::chrono::microseconds::zero();

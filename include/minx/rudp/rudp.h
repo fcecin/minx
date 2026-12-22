@@ -211,7 +211,8 @@ public:
     HS_OPEN = 0x00,
     HS_ACCEPT = 0x01,
     HS_CLOSE = 0x02, // teardown hint, sent three times and never acked
-    HS_RESET = 0x03, // "I do not know this channel", the answer to a probe
+    HS_RESET = 0x03, // as HS_CLOSE, but no clean end: ABORTED, or the answer to a
+                     // probe for a channel that is not there
   };
 
   // -----------------------------------------------------------------------
@@ -254,8 +255,9 @@ public:
     HANDSHAKE_FAILED = 2, // sent OPEN, never got ACCEPT
     REORDER_BREACH = 3,   // reorder buffer cap breached (resource attack)
     PEER_CLOSED = 4,      // peer sent HS_CLOSE
-    PEER_RESTART = 5,     // peer lost its end (a new open, or HS_RESET)
+    PEER_RESTART = 5,     // peer lost or aborted its end (a new open, or HS_RESET)
     SEQNO_EXHAUSTED = 6,  // msg_id or pkt_num near 32-bit limit; reopen
+    ABORTED = 7,          // app-initiated, and the peer learns that it is no clean end
   };
 
   // -----------------------------------------------------------------------
@@ -676,6 +678,7 @@ private:
     SockAddr peer;
     uint32_t channelId = 0;
     uint64_t sessionToken = 0;
+    HandshakeKind kind = HS_CLOSE;
   };
 
   // -----------------------------------------------------------------------

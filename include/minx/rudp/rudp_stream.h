@@ -81,9 +81,12 @@ public:
   /// window (bytes). 0 (default) inherits RudpConfig::maxReorderBytesPerChannel.
   void setMaxReceiveBufferBytes(std::size_t maxBytes);
 
-  void close();
+  /// The other side reads eof at the end, or operation_aborted when `reason` is
+  /// ABORTED.
+  void close(Rudp::CloseReason reason = Rudp::CloseReason::APPLICATION);
 
-  void shutdown(std::chrono::microseconds timeout);
+  void shutdown(std::chrono::microseconds timeout,
+                Rudp::CloseReason reason = Rudp::CloseReason::APPLICATION);
 
   void detach();
 
@@ -177,7 +180,8 @@ private:
   void syncReceiveWindow();
   void drainPendingWrite();
   void pushPendingWrite();
-  void doClose(bool tearDownChannel);
+  void doClose(bool tearDownChannel,
+               Rudp::CloseReason reason = Rudp::CloseReason::APPLICATION);
   static boost::system::error_code closeReasonToError(Rudp::CloseReason r);
   void postError(ErasedHandler h, boost::system::error_code ec);
   void postRead(ErasedHandler h, std::size_t copied);
@@ -270,6 +274,7 @@ private:
 
   bool shutdownPending_ = false;
   std::chrono::microseconds shutdownTimeout_{0};
+  Rudp::CloseReason shutdownReason_ = Rudp::CloseReason::APPLICATION;
 
   bool established_ = false;
   bool pushedBytes_ = false;

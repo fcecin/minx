@@ -122,13 +122,17 @@ void RudpStream::setMaxReceiveBufferBytes(std::size_t maxBytes) {
   }
 }
 
-void RudpStream::close() { doClose(/*tearDownChannel=*/true); }
+void RudpStream::close(Rudp::CloseReason reason) {
+  doClose(/*tearDownChannel=*/true, reason);
+}
 
-void RudpStream::shutdown(std::chrono::microseconds timeout) {
+void RudpStream::shutdown(std::chrono::microseconds timeout,
+                          Rudp::CloseReason reason) {
   if (closed_ || shutdownPending_)
     return;
   shutdownPending_ = true;
   shutdownTimeout_ = timeout;
+  shutdownReason_ = reason;
   LOGTRACE << "shutdown" << VAR(channelId()) << VAR(timeout.count());
   closeAfterDrain();
 }
@@ -138,8 +142,7 @@ void RudpStream::closeAfterDrain() {
     return;
   if (!established_ && pushedBytes_)
     return;
-  rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION,
-                       shutdownTimeout_);
+  rudp()->closeChannel(peer(), channelId(), shutdownReason_, shutdownTimeout_);
 }
 
 void RudpStream::detach() { doClose(/*tearDownChannel=*/false); }
@@ -155,7 +158,7 @@ void RudpStream::setKeepAlive(std::chrono::microseconds interval) {
     rudp()->setChannelKeepAlive(peer(), channelId(), interval);
 }
 
-void RudpStream::doClose(bool tearDownChannel) {
+void RudpStream::doClose(bool tearDownChannel, Rudp::CloseReason reason) {
   if (closed_)
     return;
   closed_ = true;
@@ -185,7 +188,7 @@ void RudpStream::doClose(bool tearDownChannel) {
 
   if (tearDownChannel) {
     if (rudp()) {
-      rudp()->closeChannel(peer(), channelId(), Rudp::CloseReason::APPLICATION);
+      rudp()->closeChannel(peer(), channelId(), reason);
     }
   } else {
     std::vector<char>().swap(inboundRing_);
@@ -303,6 +306,7 @@ RudpStream::closeReasonToError(Rudp::CloseReason reason) {
   case Rudp::CloseReason::REORDER_BREACH:
   case Rudp::CloseReason::PEER_RESTART:
   case Rudp::CloseReason::SEQNO_EXHAUSTED:
+  case Rudp::CloseReason::ABORTED:
     return boost::asio::error::operation_aborted;
   }
   return boost::asio::error::operation_aborted;

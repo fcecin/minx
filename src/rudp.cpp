@@ -564,6 +564,7 @@ std::ostream& operator<<(std::ostream& os, Rudp::CloseReason r) {
   case Rudp::CloseReason::PEER_CLOSED:      return os << "PEER_CLOSED";
   case Rudp::CloseReason::PEER_RESTART:     return os << "PEER_RESTART";
   case Rudp::CloseReason::SEQNO_EXHAUSTED:  return os << "SEQNO_EXHAUSTED";
+  case Rudp::CloseReason::ABORTED:          return os << "ABORTED";
   }
   return os << "?(" << static_cast<int>(r) << ")";
 }
@@ -1544,7 +1545,7 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
   while (!closesAgain_.empty() && closesAgain_.begin()->first <= now_us) {
     const CloseAgain c = closesAgain_.begin()->second;
     closesAgain_.erase(closesAgain_.begin());
-    emitHandshakeCloseRaw(c.peer, c.channelId, c.sessionToken);
+    emitHandshakeCloseRaw(c.peer, c.channelId, c.sessionToken, nullptr, c.kind);
   }
 
   // 0) Advance memory integrals up to now_us and snapshot keys so callbacks
@@ -2784,10 +2785,12 @@ size_t Rudp::emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
 
 void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
                               ChannelState& cs) {
-  emitHandshakeCloseRaw(peer, channel_id, cs.sessionToken, &cs);
+  const HandshakeKind kind =
+    cs.closeReason == CloseReason::ABORTED ? HS_RESET : HS_CLOSE;
+  emitHandshakeCloseRaw(peer, channel_id, cs.sessionToken, &cs, kind);
   for (const uint64_t after : CLOSE_AGAIN_US)
     closesAgain_.emplace(currentTimeUs_ + after,
-                         CloseAgain{peer, channel_id, cs.sessionToken});
+                         CloseAgain{peer, channel_id, cs.sessionToken, kind});
 }
 
 void Rudp::emitHandshakeCloseRaw(const SockAddr& peer, uint32_t channel_id,
