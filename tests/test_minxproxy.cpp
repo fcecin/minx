@@ -393,8 +393,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientDisconnectCleansUp) {
   auto proxyPort = proxy.port();
   ProxyTestClient client;
   client.connect(proxyPort);
-  pollAllWithProxy(5);
-  BOOST_TEST(proxy.clientCount() == 1);
+  waitForProxy([&]() { return proxy.clientCount() == 1; }, 10);
 
   client.close();
   waitForProxy([&]() { return proxy.clientCount() == 0; }, 10);
@@ -553,8 +552,7 @@ BOOST_AUTO_TEST_CASE(TestProxyMaxClientsRejection) {
   // Client 1 connects OK.
   ProxyTestClient c1;
   c1.connect(proxyPort);
-  pollAllWithProxy(5);
-  BOOST_TEST(proxy.clientCount() == 1);
+  waitForProxy([&]() { return proxy.clientCount() == 1; }, 10);
 
   // Client 1 can get data.
   c1.sendGetInfo(0x1111);
@@ -611,8 +609,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientDisconnectAndReconnect) {
   {
     ProxyTestClient c1;
     c1.connect(proxyPort);
-    pollAllWithProxy(5);
-    BOOST_TEST(proxy.clientCount() == 1);
+    waitForProxy([&]() { return proxy.clientCount() == 1; }, 10);
 
     c1.sendGetInfo(0x1111);
     waitForProxy([&]() { return c1.hasData(); }, 10);
@@ -628,8 +625,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientDisconnectAndReconnect) {
   // New client connects and works fine.
   ProxyTestClient c2;
   c2.connect(proxyPort);
-  pollAllWithProxy(5);
-  BOOST_TEST(proxy.clientCount() == 1);
+  waitForProxy([&]() { return proxy.clientCount() == 1; }, 10);
 
   c2.sendGetInfo(0x2222);
   waitForProxy([&]() { return c2.hasData(); }, 10);
@@ -865,8 +861,7 @@ BOOST_AUTO_TEST_CASE(TestProxyStressManyClients) {
     clients.push_back(std::make_unique<ProxyTestClient>());
     clients.back()->connect(proxyPort);
   }
-  pollAllWithProxy(10);
-  BOOST_TEST(proxy.clientCount() == N);
+  waitForProxy([&]() { return proxy.clientCount() == N; }, 10);
 
   // Phase 1: All clients send GET_INFO and verify cached INFO response.
   for (int round = 0; round < ROUNDS; ++round) {
@@ -1054,8 +1049,7 @@ BOOST_AUTO_TEST_CASE(TestProxyMaxClientsReconnectAfterSlotFrees) {
   ProxyTestClient c1, c2;
   c1.connect(proxyPort);
   c2.connect(proxyPort);
-  pollAllWithProxy(5);
-  BOOST_TEST(proxy.clientCount() == 2);
+  waitForProxy([&]() { return proxy.clientCount() == 2; }, 10);
 
   // Third client should be rejected.
   ProxyTestClient c3;
@@ -1071,8 +1065,7 @@ BOOST_AUTO_TEST_CASE(TestProxyMaxClientsReconnectAfterSlotFrees) {
   // New client should now be accepted.
   ProxyTestClient c4;
   c4.connect(proxyPort);
-  pollAllWithProxy(5);
-  BOOST_TEST(proxy.clientCount() == 2);
+  waitForProxy([&]() { return proxy.clientCount() == 2; }, 10);
 
   // New client can get data.
   c4.sendGetInfo(0x4444);
