@@ -1535,6 +1535,19 @@ void Rudp::startHandshake(const SockAddr& peer, uint32_t channel_id,
   emitHandshake(peer, channel_id, cs, HS_OPEN);
 }
 
+// Each deadline of channelNextDeadlineUs() needs a case here.
+bool Rudp::hasWork(const ChannelState& cs, uint64_t now_us) const {
+  if (cs.handshakeState != HandshakeState::ESTABLISHED || !cs.sendBuf.empty() ||
+      !cs.pendingUnreliable.empty() || cs.ackElicitingInFlight > 0 ||
+      cs.lossTimeUs != 0 || cs.zwpDeadlineUs != 0 || cs.ackPending ||
+      cs.windowUpdatePending || cs.confirmPending || cs.closeOnDrain)
+    return true;
+  const uint64_t quiet =
+    (now_us > cs.lastActivityUs) ? (now_us - cs.lastActivityUs) : 0;
+  return (!cs.persistent && quiet >= channelInactivityUs_) ||
+         (cs.keepAliveUs != 0 && quiet >= cs.keepAliveUs);
+}
+
 void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
   if (dispatchDepth_ > 0)
     return;
@@ -1550,12 +1563,13 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
 
   // 0) Advance memory integrals up to now_us and snapshot keys so callbacks
   //    (onSend / onClosed) can safely register or close channels without
-  //    invalidating map iterators.
+  //    invalidating map iterators. Most channels are quiet most of the time.
   std::vector<std::pair<SockAddr, uint32_t>> keys;
   for (auto& [peerAddr, peerState] : peers_) {
     for (auto& [channel_id, cs] : peerState.channels) {
       updateMemoryIntegral(cs);
-      keys.emplace_back(peerAddr, channel_id);
+      if (hasWork(cs, now_us))
+        keys.emplace_back(peerAddr, channel_id);
     }
   }
 
@@ -1634,10 +1648,12 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
   //    Refresh keys in case onClosed() registered a replacement channel.
   keys.clear();
   for (const auto& [peerAddr, peerState] : peers_) {
-    for (const auto& [channel_id, _] : peerState.channels) {
-      keys.emplace_back(peerAddr, channel_id);
+    for (const auto& [channel_id, cs] : peerState.channels) {
+      if (hasWork(cs, now_us))
+        keys.emplace_back(peerAddr, channel_id);
     }
   }
+  tickWork_ = keys.size();
   for (const auto& [peerAddr, channel_id] : keys) {
     ChannelState* cs = findChannel(peerAddr, channel_id);
     if (!cs)

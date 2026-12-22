@@ -431,6 +431,8 @@ public:
   }
   bool isEstablished(const SockAddr& peer, uint32_t channel_id) const;
   uint64_t sessionToken(const SockAddr& peer, uint32_t channel_id) const;
+  /// How many channels the last tick() had work for.
+  size_t _testTickWork() const { return tickWork_; }
 
 private:
   // -----------------------------------------------------------------------
@@ -800,6 +802,9 @@ private:
   void reapClosedChannelIfNeeded(const SockAddr& peer, uint32_t channel_id);
   bool checkChannelDrainClose(const SockAddr& peer, uint32_t channel_id,
                               ChannelState& cs, uint64_t now_us);
+  // False for a quiet channel: nothing to send, to confirm or to wait for, and not
+  // yet at its idle or keepalive time.
+  bool hasWork(const ChannelState& cs, uint64_t now_us) const;
   void runHousekeepingAndTimers(uint64_t now_us);
 
   // -----------------------------------------------------------------------
@@ -828,6 +833,7 @@ private:
   uint64_t currentTimeUs_ = 0;
 
   unsigned dispatchDepth_ = 0;
+  size_t tickWork_ = 0;
 
   ClosedObserver closedObserver_;
 };

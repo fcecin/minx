@@ -5870,6 +5870,56 @@ BOOST_AUTO_TEST_CASE(TestRudpOneBlockDoesNotPushOutOtherOpens) {
   BOOST_TEST(bob.isEstablished(aA, 89));
 }
 
+// A tick has no work for a channel that is open and quiet.
+BOOST_AUTO_TEST_CASE(TestRudpATickLeavesQuietChannelsAlone) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.maxChannelsPerPeer = 200;
+  cfg.rngSeed = 0x3D01;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0x3D02;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  const SockAddr aA = makeAddr(41231), bA = makeAddr(41232);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  for (uint32_t cid = 1; cid <= 200; ++cid)
+    BOOST_REQUIRE(aliceL.registerChannel(alice, bA, cid) != nullptr);
+  // The opens, the confirmations and the last acknowledgements.
+  for (int i = 0; i < 20; ++i) {
+    now += 10'000;
+    alice.tick(now);
+    bob.tick(now);
+    wire.deliverAll(now);
+  }
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+  BOOST_REQUIRE(bob.isEstablished(aA, 200));
+
+  now += 10'000;
+  alice.tick(now);
+  bob.tick(now);
+  BOOST_TEST(alice._testTickWork() == 0u);
+  BOOST_TEST(bob._testTickWork() == 0u);
+
+  // One channel with a message is work, and the message arrives.
+  BOOST_REQUIRE(alice.push(bA, 7, Bytes{'x'}, /*reliable=*/true));
+  now += 10'000;
+  alice.tick(now);
+  BOOST_TEST(alice._testTickWork() == 1u);
+  wire.deliverAll(now);
+  BOOST_TEST(bobL.handler(aA, 7)->reliableMessages.size() == 1u);
+
+  // The idle end still comes for all of them.
+  now += 61'000'000;
+  alice.tick(now);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+}
+
 // Regression (Fable #3): an idle 3-way open (no client data pushed yet) whose
 // Leg 3 confirm packet is dropped on the wire must recover automatically via
 // PTO retransmission of the ack-eliciting confirm probe.
