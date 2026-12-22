@@ -150,6 +150,7 @@ void MinxProxy::onChannelReady(size_t idx, uint64_t newSpendable) {
   auto& ch = channels_[idx];
   ch.state = Channel::State::READY;
   ch.spendable = newSpendable;
+  ch.readyAt = steady_clock::now();
   LOGTRACE << "onChannelReady" << VAR(idx) << VAR(HEXU64(newSpendable));
   tryProcessQueue();
 }
@@ -521,6 +522,11 @@ void MinxProxy::scheduleSweep() {
           (now - ch.sentAt) > config_.channelTimeout) {
         LOGTRACE << "channel timeout" << VAR(i);
         pendingResponses_.erase(ch.sentGPassword);
+        handshakeChannel(i);
+      } else if (ch.state == Channel::State::READY &&
+                 (now - ch.readyAt) > config_.ticketRefresh) {
+        // The upstream node forgets a ticket after a while. This one was not
+        // used, so get a new one (and a new INFO for the cache).
         handshakeChannel(i);
       }
     }

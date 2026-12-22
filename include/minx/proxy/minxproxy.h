@@ -63,6 +63,11 @@ struct MinxProxyConfig {
   /** Timeout for a channel waiting for a response before re-handshaking. */
   std::chrono::seconds channelTimeout{10};
 
+  /** Age at which the ticket of an idle channel is replaced. A MINX node keeps
+   *  a ticket that it gave for at least 60 s, and drops a message that spends
+   *  an older one. */
+  std::chrono::seconds ticketRefresh{30};
+
   /** Sweep interval for checking channel timeouts and cleaning queues. */
   std::chrono::seconds sweepInterval{3};
 
@@ -176,6 +181,7 @@ private:
     uint64_t spendable = 0;     // server's gpassword we can spend next
     uint64_t sentGPassword = 0; // the gpassword we sent, for correlation
     std::chrono::steady_clock::time_point sentAt;
+    std::chrono::steady_clock::time_point readyAt; // when `spendable` came
   };
 
   void handshakeChannel(size_t idx);

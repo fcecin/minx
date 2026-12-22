@@ -1552,6 +1552,35 @@ BOOST_AUTO_TEST_CASE(TestProxyChannelRecoveryAfterTimeout) {
   BOOST_TEST_MESSAGE("--- Proxy: Channel recovery after timeout complete ---");
 }
 
+// The upstream node forgets a ticket that is not spent. An idle channel gets a
+// new one in time.
+BOOST_AUTO_TEST_CASE(TestProxyRefreshesIdleTickets) {
+  TestNode serverNode("Server", "127.0.0.1", 0, testServerConfig());
+  registerNode(serverNode);
+  serverNode.startNetwork(1);
+  std::atomic<int> asked{0};
+  serverNode.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                      const minx::MinxGetInfo& msg) {
+    ++asked;
+    serverNode.minx->sendInfo(addr, {0, serverNode.minx->generatePassword(),
+                                     msg.gpassword, 1, serverNode.key, {}});
+  };
+
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 2;
+  proxyCfg.ticketRefresh = std::chrono::seconds(1);
+  const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
+  const auto upstreamEp = boost::asio::ip::udp::endpoint(
+    asio::ip::make_address("127.0.0.1"), serverNode.boundPort());
+  minx::MinxProxy proxy(listenEp, upstreamEp, proxyCfg);
+
+  waitForProxy([&]() { return proxy.readyChannelCount() == 2; }, 10);
+  waitForProxy([&]() { return asked.load() >= 6; }, 15);
+  waitForProxy([&]() { return proxy.readyChannelCount() == 2; }, 10);
+  proxy.stop();
+}
+
 // Regression (H1): MinxProxy must bind its local UDP socket to a protocol-matched
 // wildcard address (0.0.0.0 / ::), not the remote upstream IP, so pointing at a
 // non-local upstream IP does not fail with EADDRNOTAVAIL.
