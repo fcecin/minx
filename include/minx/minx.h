@@ -376,7 +376,7 @@ private:
   };
   using RecvBuffersInfo = std::unique_ptr<RecvSlot[]>;
   using RecvBufferType = ArrayBuffer<MAX_UDP_BYTES>;
-  using RecvBuffers = std::unique_ptr<RecvBufferType[]>;
+  using RecvBuffers = std::vector<std::unique_ptr<RecvBufferType>>;
 
   RecvBuffers recvBuffers_;
   RecvBuffersInfo recvBuffersInfo_;

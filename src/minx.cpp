@@ -71,10 +71,7 @@ Minx::Minx(MinxListener* listener, const MinxConfig config)
     throw std::invalid_argument("spendSlotSize must be >= 1");
   }
   recvBuffersInfo_ = std::make_unique<RecvSlot[]>(config.recvBuffersSize);
-  recvBuffers_ = std::make_unique<RecvBufferType[]>(config.recvBuffersSize);
-  for (size_t i = 0; i < config.recvBuffersSize; ++i) {
-    recvBuffers_[i].setSizeToCapacity();
-  }
+  recvBuffers_.resize(config.recvBuffersSize);
   updatePoWSpendCache();
   LOGTRACE << "Minx done";
 }
@@ -944,10 +941,14 @@ void Minx::receive() {
   }
 
   auto& buf = recvBuffers_[bufIndex];
+  if (!buf) { // made at its first use: a quiet node needs few of them
+    buf = std::make_unique<RecvBufferType>();
+    buf->setSizeToCapacity();
+  }
   auto& slot = recvBuffersInfo_[bufIndex];
   ++netIOHandlerCount_;
   socket_->async_receive_from(
-    buf.getAsioBufferToWrite(), slot.remoteAddr_,
+    buf->getAsioBufferToWrite(), slot.remoteAddr_,
     boost::asio::bind_executor(
       *netIOStrand_, std::bind_front(&Minx::onReceivePacket, this, bufIndex)));
 }
@@ -1005,7 +1006,7 @@ void Minx::onProcessPacket(size_t slotIndex, size_t bytes_transferred) {
     return;
 
   auto& remoteAddr_ = slot.remoteAddr_;
-  auto& buffer_ = recvBuffers_[slotIndex];
+  auto& buffer_ = *recvBuffers_[slotIndex];
 
   uint8_t code;
   buffer_.setSize(bytes_transferred);
