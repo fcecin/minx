@@ -1581,6 +1581,58 @@ BOOST_AUTO_TEST_CASE(TestProxyRefreshesIdleTickets) {
   proxy.stop();
 }
 
+// A request with no response does not hold the ticket of its channel: other
+// requests go on, and a late response still finds its client.
+BOOST_AUTO_TEST_CASE(TestProxySilentRequestFreesItsChannel) {
+  TestNode serverNode("Server", "127.0.0.1", 0, testServerConfig());
+  registerNode(serverNode);
+  serverNode.startNetwork(1);
+  serverNode.listener.onGetInfo = [&](const minx::SockAddr& addr,
+                                      const minx::MinxGetInfo& msg) {
+    serverNode.minx->sendInfo(addr, {0, serverNode.minx->generatePassword(),
+                                     msg.gpassword, 1, serverNode.key, {}});
+  };
+  // The payload 0x01 gets no response at once. The test answers it later.
+  std::atomic<uint64_t> silent{0};
+  minx::SockAddr from;
+  serverNode.listener.onMessage = [&](const minx::SockAddr& addr,
+                                      const minx::MinxMessage& msg) {
+    if (!msg.data.empty() && msg.data[0] == 0x01) {
+      from = addr;
+      silent = msg.gpassword;
+      return;
+    }
+    serverNode.minx->sendMessage(
+      addr, {0, serverNode.minx->generatePassword(), msg.gpassword, msg.data});
+  };
+
+  auto proxyCfg = testProxyConfig();
+  proxyCfg.packetLossBps = 0;
+  proxyCfg.numChannels = 1;
+  proxyCfg.channelTimeout = std::chrono::seconds(30);
+  const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
+  const auto upstreamEp = boost::asio::ip::udp::endpoint(
+    asio::ip::make_address("127.0.0.1"), serverNode.boundPort());
+  minx::MinxProxy proxy(listenEp, upstreamEp, proxyCfg);
+  waitForProxy([&]() { return proxy.readyChannelCount() == 1; }, 10);
+
+  ProxyTestClient quiet, other;
+  quiet.connect(proxy.port());
+  other.connect(proxy.port());
+  quiet.sendMessage(0x7001, 0, {0x01});
+  waitForProxy([&]() { return silent.load() != 0; }, 10);
+
+  other.sendMessage(0x7002, 0, {0x02});
+  waitForProxy([&]() { return other.hasData(); }, 5);
+  BOOST_TEST(other.recvMsg().back() == 0x02);
+
+  serverNode.minx->sendMessage(
+    from, {0, serverNode.minx->generatePassword(), silent.load(), {'o', 'k'}});
+  waitForProxy([&]() { return quiet.hasData(); }, 5);
+  BOOST_TEST(quiet.recvMsg().back() == 'k');
+  proxy.stop();
+}
+
 // Regression (H1): MinxProxy must bind its local UDP socket to a protocol-matched
 // wildcard address (0.0.0.0 / ::), not the remote upstream IP, so pointing at a
 // non-local upstream IP does not fail with EADDRNOTAVAIL.

@@ -60,8 +60,13 @@ struct MinxProxyConfig {
   /** Number of independent ticket channels to the upstream server. */
   size_t numChannels = 8;
 
-  /** Timeout for a channel waiting for a response before re-handshaking. */
+  /** How long a request waits for its response. */
   std::chrono::seconds channelTimeout{10};
+
+  /** How long a channel waits for the ticket in a response. A server can leave
+   *  a request with no response. After this time the channel gets a ticket with
+   *  a new handshake, and the request goes on waiting. */
+  std::chrono::seconds ticketWait{2};
 
   /** Age at which the ticket of an idle channel is replaced. A MINX node keeps
    *  a ticket that it gave for at least 60 s, and drops a message that spends
@@ -69,7 +74,7 @@ struct MinxProxyConfig {
   std::chrono::seconds ticketRefresh{30};
 
   /** Sweep interval for checking channel timeouts and cleaning queues. */
-  std::chrono::seconds sweepInterval{3};
+  std::chrono::seconds sweepInterval{1};
 
   /** Maximum queued requests waiting for a channel (0 = unlimited). */
   size_t maxQueueSize = 0;
@@ -216,6 +221,8 @@ private:
     uint64_t clientGPassword;
     size_t channelIdx;
     uint8_t msgType;
+    std::chrono::steady_clock::time_point sentAt =
+      std::chrono::steady_clock::now();
   };
   std::unordered_map<uint64_t, PendingInfo> pendingResponses_;
 

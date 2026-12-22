@@ -519,9 +519,8 @@ void MinxProxy::scheduleSweep() {
       auto& ch = channels_[i];
       if ((ch.state == Channel::State::HANDSHAKING ||
            ch.state == Channel::State::BUSY) &&
-          (now - ch.sentAt) > config_.channelTimeout) {
+          (now - ch.sentAt) > config_.ticketWait) {
         LOGTRACE << "channel timeout" << VAR(i);
-        pendingResponses_.erase(ch.sentGPassword);
         handshakeChannel(i);
       } else if (ch.state == Channel::State::READY &&
                  (now - ch.readyAt) > config_.ticketRefresh) {
@@ -530,6 +529,10 @@ void MinxProxy::scheduleSweep() {
         handshakeChannel(i);
       }
     }
+
+    std::erase_if(pendingResponses_, [&](const auto& p) {
+      return (now - p.second.sentAt) > config_.channelTimeout;
+    });
 
     queue_.erase(
       std::remove_if(queue_.begin(), queue_.end(),
