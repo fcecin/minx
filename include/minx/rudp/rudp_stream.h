@@ -89,6 +89,9 @@ public:
 
   void setPersistent(bool persistent = true);
 
+  /// Rudp::setChannelKeepAlive for the channel of this stream.
+  void setKeepAlive(std::chrono::microseconds interval);
+
   bool is_open() const noexcept { return !closed_; }
 
   std::optional<Rudp::CloseReason> getCloseReason() const noexcept {

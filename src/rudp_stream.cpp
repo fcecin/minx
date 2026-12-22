@@ -150,6 +150,11 @@ void RudpStream::setPersistent(bool persistent) {
     rudp()->setChannelPersistent(peer(), channelId(), persistent_);
 }
 
+void RudpStream::setKeepAlive(std::chrono::microseconds interval) {
+  if (!closed_ && rudp())
+    rudp()->setChannelKeepAlive(peer(), channelId(), interval);
+}
+
 void RudpStream::doClose(bool tearDownChannel) {
   if (closed_)
     return;

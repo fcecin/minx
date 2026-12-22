@@ -1036,6 +1036,51 @@ BOOST_AUTO_TEST_CASE(TestRudpAResetNeedsTheTokenAndAProbe) {
   BOOST_TEST(alice.channelCount(bA) == 0u);
 }
 
+// A keepalive holds a quiet channel on both sides. A peer that is gone ends it at the
+// inactivity time.
+BOOST_AUTO_TEST_CASE(TestRudpKeepAliveHoldsAQuietChannel) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.channelInactivityTimeout = std::chrono::seconds(1);
+  cfg.rngSeed = 0xA11E1;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xA11E2;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(9950), bA = makeAddr(9951);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 0;
+  aliceL.push(alice, bA, 1, B("hi"), true);
+  auto run = [&](uint64_t us, bool bobLives) {
+    for (const uint64_t end = now + us; now < end; now += 10'000) {
+      alice.tick(now);
+      if (bobLives) {
+        bob.tick(now);
+        wire.deliverAll(now);
+      } else {
+        wire.clearQueue();
+      }
+    }
+  };
+  run(100'000, true);
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+  BOOST_REQUIRE(bob.isEstablished(aA, 1));
+
+  alice.setChannelKeepAlive(bA, 1, std::chrono::milliseconds(300));
+  const uint64_t before = alice.metricsFor(bA, 1)->bytesSent;
+  run(5'000'000, true);
+  BOOST_TEST(alice.isEstablished(bA, 1));
+  BOOST_TEST(bob.isEstablished(aA, 1));
+  // One probe for each 300 ms, and each ACK moves the time of the next one.
+  BOOST_TEST(alice.metricsFor(bA, 1)->bytesSent - before <= 17 * 100u);
+
+  run(2'000'000, false);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+}
+
 // ---------------------------------------------------------------------------
 // 12a2. setChannelPersistent exempts a channel from idle GC.
 //

@@ -386,6 +386,13 @@ public:
   void setChannelPersistent(const SockAddr& peer, uint32_t channel_id,
                             bool persistent = true);
 
+  /// Send a probe when the channel had no traffic for `interval` (0 = off, the
+  /// default). The ACK is traffic for both sides, so a quiet channel does not
+  /// idle out. A peer that does not answer still ends the channel at the
+  /// inactivity time.
+  void setChannelKeepAlive(const SockAddr& peer, uint32_t channel_id,
+                           std::chrono::microseconds interval);
+
   /// Optional receive-side flow-control feedback from an upper-layer
   /// buffering handler (such as RudpStream). Tells RUDP how many unread
   /// reliable bytes the handler is currently holding and its buffer
@@ -603,6 +610,7 @@ private:
     uint64_t lastActivityUs = 0;
     uint64_t ackWaitSinceUs = 0;
     bool persistent = false;
+    uint64_t keepAliveUs = 0; // 0 = off
 
     // Metrics
     ChannelMetrics metrics;

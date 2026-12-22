@@ -689,6 +689,12 @@ void Rudp::setChannelPersistent(const SockAddr& peer, uint32_t channel_id,
   cs->persistent = persistent;
 }
 
+void Rudp::setChannelKeepAlive(const SockAddr& peer, uint32_t channel_id,
+                               std::chrono::microseconds interval) {
+  if (ChannelState* cs = findChannel(peer, channel_id))
+    cs->keepAliveUs = static_cast<uint64_t>(interval.count());
+}
+
 void Rudp::updateReceiveBuffer(const SockAddr& peer, uint32_t channel_id,
                                size_t appBufferedBytes,
                                size_t windowCapacityBytes) {
@@ -1659,6 +1665,16 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
             break;
           updateZwpTimer(*cs);
         }
+      }
+
+      // Keepalive of a quiet channel. A probe is no activity of our own, so
+      // only the ACK of the peer moves the idle time.
+      if (cs->keepAliveUs != 0 && cs->ackElicitingInFlight == 0 &&
+          cs->sendBuf.empty() && now_us >= cs->lastActivityUs + cs->keepAliveUs) {
+        emitOnePacket(peerAddr, channel_id, *cs, /*ackOnly=*/true,
+                      /*isProbe=*/true);
+        if (cs->handshakeState != HandshakeState::ESTABLISHED)
+          break;
       }
 
       // Emit ready data (and piggybacked ACKs) or due delayed ACK.
