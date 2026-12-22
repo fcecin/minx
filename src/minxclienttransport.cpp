@@ -47,8 +47,13 @@ bool MinxClientTransport::start(uint16_t localPort) {
       return false;
     }
     started_ = true;
-    netIOThread_ = std::thread([this]() { runIOContext(netIO_); });
-    taskIOThread_ = std::thread([this]() { runIOContext(taskIO_); });
+    try {
+      netIOThread_ = std::thread([this]() { runIOContext(netIO_); });
+      taskIOThread_ = std::thread([this]() { runIOContext(taskIO_); });
+    } catch (...) { // the system gives no more threads
+      stop();
+      throw;
+    }
     return true;
   }
   if (tcp_) {
@@ -62,7 +67,8 @@ void MinxClientTransport::stop() {
     if (!started_)
       return;
     started_ = false;
-    udp_->closeSocket(false);
+    // After a start that got no thread, nobody else runs the handlers.
+    udp_->closeSocket(/*shouldPoll=*/!taskIOThread_.joinable());
     if (taskIOWorkGuard_) {
       taskIOWorkGuard_->reset();
       taskIOWorkGuard_.reset();

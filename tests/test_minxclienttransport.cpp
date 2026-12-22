@@ -3,9 +3,11 @@
 #include <minx/proxy/minxclienttransport.h>
 
 #include "minx_mock.h"
+#include "no_new_threads.h"
 
 #include <atomic>
 #include <stdexcept>
+#include <system_error>
 
 using namespace minx_test;
 
@@ -154,5 +156,21 @@ BOOST_AUTO_TEST_CASE(TestUdpIpv4AndStopRestartCycle) {
 
   client.stop();
 }
+
+#ifdef __GLIBC__
+// A start that gets no thread gives the socket back. The next start works.
+BOOST_AUTO_TEST_CASE(TestStartWithNoThread) {
+  MinxMockListener l;
+  minx::MinxClientTransport client(
+    &l, minx::SockAddr(boost::asio::ip::address_v6::loopback(), 9));
+  client.setUseDataset(false);
+  {
+    NoNewThreads none;
+    BOOST_CHECK_THROW(client.start(0), std::system_error);
+  }
+  BOOST_TEST(client.start(0));
+  client.stop();
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()
