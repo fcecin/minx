@@ -1011,4 +1011,41 @@ BOOST_AUTO_TEST_CASE(TestRudpV1RejectsV0PacketsCleanly) {
   BOOST_TEST(bobL.abuses.empty());
 }
 
+// A graceful close gives a slow peer all the bytes. Its timeout ends a channel
+// whose peer takes nothing, and not one whose peer takes the bytes slowly.
+BOOST_AUTO_TEST_CASE(TestRudpV1GracefulCloseGivesASlowPeerAllBytes) {
+  LinkConfig link;
+  link.bandwidthBps = 1'000'000ULL;  // 1 Mbit/s
+  link.oneWayDelayUs = 25'000ULL;    // 50 ms RTT
+  link.queueCapacityBytes = 64 * 1024;
+
+  SingleFlowSim sim(link, link);
+  auto aliceH = std::make_shared<BulkHandler>();
+  BOOST_REQUIRE(sim.alice->registerChannel(sim.bAddr, 1, aliceH));
+
+  // 1.2 MB fit in the send buffer, and take about 10 s on this link.
+  const uint32_t TOTAL = 1000;
+  for (uint32_t i = 0; i < TOTAL; ++i)
+    BOOST_REQUIRE(sim.alice->push(sim.bAddr, 1, makeBulkMsg(i), true));
+
+  const uint64_t startUs = sim.nowUs;
+  sim.runUntil(startUs + 1'000'000ULL, [&]() {
+    return sim.alice->isEstablished(sim.bAddr, 1);
+  });
+  BOOST_REQUIRE(sim.alice->isEstablished(sim.bAddr, 1));
+
+  // The timeout that CES gives (kRudpStreamCloseTimeout).
+  sim.alice->closeChannel(sim.bAddr, 1, Rudp::CloseReason::APPLICATION,
+                          std::chrono::seconds(3));
+  sim.runUntil(startUs + 60'000'000ULL, [&]() {
+    return sim.bobL.accepted && sim.bobL.accepted->closed;
+  });
+
+  BOOST_REQUIRE(sim.bobL.accepted);
+  BOOST_TEST(sim.bobL.accepted->closed);
+  BOOST_TEST(aliceH->closed);
+  BOOST_TEST(!sim.bobL.accepted->orderError);
+  BOOST_TEST(sim.bobL.accepted->receivedMsgs == TOTAL);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

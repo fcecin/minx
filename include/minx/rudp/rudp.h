@@ -603,6 +603,7 @@ private:
     bool closeOnDrain = false;
     CloseReason closeOnDrainReason = CloseReason::APPLICATION;
     uint64_t closeOnDrainDeadlineUs = 0;
+    uint64_t closeOnDrainTimeoutUs = 0; // the deadline after each ack
   };
 
   struct PeerState {

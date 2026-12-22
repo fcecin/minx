@@ -607,8 +607,8 @@ void Rudp::closeChannel(const SockAddr& peer, uint32_t channel_id,
       cs.handshakeState == HandshakeState::ESTABLISHED && !cs.closeOnDrain) {
     cs.closeOnDrain = true;
     cs.closeOnDrainReason = reason;
-    cs.closeOnDrainDeadlineUs =
-      currentTimeUs_ + static_cast<uint64_t>(timeout.count());
+    cs.closeOnDrainTimeoutUs = static_cast<uint64_t>(timeout.count());
+    cs.closeOnDrainDeadlineUs = currentTimeUs_ + cs.closeOnDrainTimeoutUs;
     LOGTRACE << "closeChannel deferred (drain then close)" << SVAR(peer)
              << VAR(channel_id) << VAR(reason) << VAR(timeout.count());
     foldChannelDeadline(cs);
@@ -2496,6 +2496,12 @@ void Rudp::handleChannelPacket(const SockAddr& peer,
   }
 
   updateZwpTimer(*cs);
+
+  // The timeout of a graceful close is for a peer that takes nothing. A peer
+  // that takes the bytes slowly gets all of them.
+  if (ackedSomething && cs->closeOnDrain) {
+    cs->closeOnDrainDeadlineUs = currentTimeUs_ + cs->closeOnDrainTimeoutUs;
+  }
 
   if (ackedSomething && cs->handler) {
     DepthGuard g(dispatchDepth_);

@@ -459,8 +459,9 @@ Drop a single channel. SO_LINGER-shaped.
 - The channel keeps pulsing normally: in-flight reliable bytes keep
   retransmitting, ACKs keep being processed.
 - When `sendBuf` and `pendingUnreliable` empty, OR `timeout`
-  elapses (whichever first), HS_CLOSE fires and the channel tears
-  down via the normal path.
+  passes with no new ACK (whichever first), HS_CLOSE fires and the
+  channel tears down via the normal path. A peer that takes the
+  bytes slowly gets all of them.
 - Only meaningful for ESTABLISHED channels; other states fall
   through to the immediate path.
 - A second `closeChannel` call on an already-marked channel
