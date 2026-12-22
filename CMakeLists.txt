@@ -50,6 +50,12 @@ endif()
 
 FetchContent_MakeAvailable(randomx)
 
+# A debug build optimizes RandomX too. With no optimization, the tests that mine
+# take ten times as long.
+if(NOT MSVC)
+  target_compile_options(randomx PRIVATE $<$<CONFIG:Debug>:-O2>)
+endif()
+
 # logkv
 
 FetchContent_Declare(
