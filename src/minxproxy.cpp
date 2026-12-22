@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <stdexcept>
 
 LOG_MODULE_DISABLED("minx_proxy")
@@ -512,40 +513,51 @@ void MinxProxy::scheduleSweep() {
   sweepTimer_.async_wait([this](boost::system::error_code ec) {
     if (ec || !running_.load(std::memory_order_relaxed))
       return;
-
-    auto now = steady_clock::now();
-
-    for (size_t i = 0; i < channels_.size(); ++i) {
-      auto& ch = channels_[i];
-      if ((ch.state == Channel::State::HANDSHAKING ||
-           ch.state == Channel::State::BUSY) &&
-          (now - ch.sentAt) > config_.ticketWait) {
-        LOGTRACE << "channel timeout" << VAR(i);
-        handshakeChannel(i);
-      } else if (ch.state == Channel::State::READY &&
-                 (now - ch.readyAt) > config_.ticketRefresh) {
-        // The upstream node forgets a ticket after a while. This one was not
-        // used, so get a new one (and a new INFO for the cache).
-        handshakeChannel(i);
-      }
-    }
-
-    std::erase_if(pendingResponses_, [&](const auto& p) {
-      return (now - p.second.sentAt) > config_.channelTimeout;
-    });
-
-    queue_.erase(
-      std::remove_if(queue_.begin(), queue_.end(),
-                     [this](const auto& req) {
-                       if (!req.client->isClosed()) return false;
-                       dequeued(req.client);
-                       return true;
-                     }),
-      queue_.end());
-    queued_.store(queue_.size(), std::memory_order_relaxed);
-
+    sweep();
     scheduleSweep();
   });
+}
+
+void MinxProxy::sweep() {
+  auto now = steady_clock::now();
+
+  for (size_t i = 0; i < channels_.size(); ++i) {
+    auto& ch = channels_[i];
+    if ((ch.state == Channel::State::HANDSHAKING ||
+         ch.state == Channel::State::BUSY) &&
+        (now - ch.sentAt) > config_.ticketWait) {
+      LOGTRACE << "channel timeout" << VAR(i);
+      handshakeChannel(i);
+    } else if (ch.state == Channel::State::READY &&
+               (now - ch.readyAt) > config_.ticketRefresh) {
+      // The upstream node forgets a ticket after a while. This one was not
+      // used, so get a new one (and a new INFO for the cache).
+      handshakeChannel(i);
+    }
+  }
+
+  std::erase_if(pendingResponses_, [&](const auto& p) {
+    return (now - p.second.sentAt) > config_.channelTimeout;
+  });
+
+  queue_.erase(
+    std::remove_if(queue_.begin(), queue_.end(),
+                   [this](const auto& req) {
+                     if (!req.client->isClosed()) return false;
+                     dequeued(req.client);
+                     return true;
+                   }),
+    queue_.end());
+  queued_.store(queue_.size(), std::memory_order_relaxed);
+}
+
+void MinxProxy::_testSweep() {
+  std::promise<void> done;
+  asio::post(io_, [&]() {
+    sweep();
+    done.set_value();
+  });
+  done.get_future().wait();
 }
 
 } // namespace minx

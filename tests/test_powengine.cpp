@@ -3,6 +3,8 @@
 #include <minx/minx.h>
 #include <minx/powengine.h>
 
+#include "minx_mock.h"
+
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -45,12 +47,8 @@ BOOST_AUTO_TEST_CASE(TestDestroyQueuedPoWEngineDoesNotCrash) {
   m.createPoWEngine(k3);
 
   // Two debug builds of a RandomX cache take over 10 s on a busy machine.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-  while (!m.checkPoWEngine(k3) &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  BOOST_TEST(m.checkPoWEngine(k3) == true);
+  BOOST_TEST(minx_test::waitUntil([&]() { return m.checkPoWEngine(k3); },
+                                  std::chrono::seconds(120)));
   BOOST_TEST(m.getPoWEngine(k2) == nullptr);
 }
 

@@ -3,6 +3,8 @@
 #include <minx/blog.h>
 #include <minx/proxy/tcp_server.h>
 
+#include "minx_mock.h"
+
 #include <boost/asio.hpp>
 #include <boost/endian/conversion.hpp>
 
@@ -63,6 +65,16 @@ public:
     sock_.close(ec);
   }
 
+  // True when the server has closed the connection.
+  bool closedByServer() {
+    boost::system::error_code ec;
+    uint8_t b;
+    sock_.non_blocking(true);
+    sock_.receive(asio::buffer(&b, 1), tcp::socket::message_peek, ec);
+    sock_.non_blocking(false);
+    return ec && ec != asio::error::would_block && ec != asio::error::try_again;
+  }
+
   tcp::socket& socket() { return sock_; }
 
 private:
@@ -101,18 +113,13 @@ struct SpyHandler : minx::TcpServerHandler {
   }
 };
 
-// Poll io_context until a condition is met or timeout.
-static void pollUntil(asio::io_context& io, std::function<bool()> pred,
-                      int timeoutMs = 5000) {
-  auto start = std::chrono::steady_clock::now();
-  while (!pred()) {
-    io.poll_one();
-    if (std::chrono::steady_clock::now() - start >
-        std::chrono::milliseconds(timeoutMs)) {
-      BOOST_FAIL("pollUntil timeout");
-    }
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+// Poll io_context until a condition is met.
+static void pollUntil(asio::io_context& io, std::function<bool()> pred) {
+  const bool met = minx_test::waitUntil([&]() {
+    io.poll();
+    return pred();
+  });
+  BOOST_REQUIRE_MESSAGE(met, "pollUntil timeout");
   // Drain remaining handlers.
   io.poll();
 }
@@ -183,11 +190,8 @@ BOOST_AUTO_TEST_CASE(TestEchoRoundTrip) {
 
   pollUntil(io, [&]() { return handler.messages >= 1; });
 
-  // Poll a bit more so the echo write completes.
-  for (int i = 0; i < 50; ++i) {
-    io.poll_one();
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+  // Poll until the echo is here, because recvMsg() blocks.
+  pollUntil(io, [&]() { return client.socket().available() >= 2 + msg.size(); });
 
   auto reply = client.recvMsg();
   std::string got(reply.begin(), reply.end());
@@ -273,11 +277,7 @@ BOOST_AUTO_TEST_CASE(TestMaxClientsRejection) {
   // Third client should get rejected.
   TestTcpClient c3(io);
   c3.connect(port);
-
-  for (int i = 0; i < 100; ++i) {
-    io.poll_one();
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+  pollUntil(io, [&]() { return c3.closedByServer(); });
 
   BOOST_TEST(server.clientCount() == 2);
   BOOST_TEST(handler.connects == 2);
@@ -301,6 +301,7 @@ BOOST_AUTO_TEST_CASE(TestAcceptResumesAfterError) {
   TestTcpClient c1(io), c2(io);
   c1.socket().open(tcp::v4());
   c2.socket().open(tcp::v4());
+  server._testSetAcceptRetry(std::chrono::milliseconds(1));
 
   rlimit saved{};
   BOOST_REQUIRE(::getrlimit(RLIMIT_NOFILE, &saved) == 0);
@@ -311,11 +312,12 @@ BOOST_AUTO_TEST_CASE(TestAcceptResumesAfterError) {
   low.rlim_cur = static_cast<rlim_t>(lowest);
   BOOST_REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
   c1.connect(port);
-  for (int i = 0; i < 200; ++i) {
-    io.poll_one();
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+  const bool failed = minx_test::waitUntil([&]() {
+    io.poll();
+    return server._testAcceptErrors() > 0;
+  });
   BOOST_REQUIRE(::setrlimit(RLIMIT_NOFILE, &saved) == 0);
+  BOOST_REQUIRE(failed);
   BOOST_TEST(handler.connects == 0);
 
   c2.connect(port);
@@ -343,11 +345,7 @@ BOOST_AUTO_TEST_CASE(TestServerSendToClient) {
   std::string msg = "server push";
   handler.lastSession->send(reinterpret_cast<const uint8_t*>(msg.data()),
                             msg.size());
-
-  for (int i = 0; i < 50; ++i) {
-    io.poll_one();
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+  pollUntil(io, [&]() { return client.socket().available() >= 2 + msg.size(); });
 
   auto reply = client.recvMsg();
   std::string got(reply.begin(), reply.end());
@@ -374,12 +372,7 @@ BOOST_AUTO_TEST_CASE(TestLargeMessage) {
 
   client.sendMsg(big.data(), big.size());
 
-  pollUntil(io, [&]() { return handler.messages >= 1; });
-
-  for (int i = 0; i < 100; ++i) {
-    io.poll_one();
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
-  }
+  pollUntil(io, [&]() { return client.socket().available() >= 2 + big.size(); });
 
   auto reply = client.recvMsg();
   BOOST_TEST(reply.size() == 2048u);

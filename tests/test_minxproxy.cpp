@@ -90,6 +90,16 @@ public:
 
   bool hasData() { return sock_.available() > 0; }
 
+  // True when the proxy has closed the connection.
+  bool closedByProxy() {
+    boost::system::error_code ec;
+    uint8_t b;
+    sock_.non_blocking(true);
+    sock_.receive(asio::buffer(&b, 1), tcp::socket::message_peek, ec);
+    sock_.non_blocking(false);
+    return ec && ec != asio::error::would_block && ec != asio::error::try_again;
+  }
+
   void close() {
     boost::system::error_code ec;
     sock_.shutdown(tcp::socket::shutdown_both, ec);
@@ -131,34 +141,16 @@ inline minx::MinxConfig testServerConfig() {
 inline minx::MinxProxyConfig testProxyConfig() {
   minx::MinxProxyConfig cfg;
   cfg.packetLossBps = PROXY_TEST_PACKET_LOSS_BPS;
-  cfg.channelTimeout = std::chrono::seconds(3);
-  cfg.sweepInterval = std::chrono::seconds(1);
+  // The proxy sweeps only in a test about the sweep. So no channel asks again,
+  // and no request ends, because the machine is slow.
+  cfg.sweepInterval = std::chrono::hours(1);
   return cfg;
 }
 
 // Fixture: server node polling. Proxy runs its own thread.
 struct ProxyTestFixture : MinxMockFixture {
-
-  void pollAllWithProxy(int cycles = 1) {
-    for (int i = 0; i < cycles; ++i) {
-      for (auto* node : activeNodes) {
-        node->poll();
-        if (node->minx->checkPoWEngine(node->key))
-          node->processPoW();
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-  }
-
   void waitForProxy(std::function<bool()> predicate, int timeoutSecs = 30) {
-    auto start = std::chrono::steady_clock::now();
-    while (!predicate()) {
-      pollAllWithProxy();
-      if (std::chrono::steady_clock::now() - start >
-          std::chrono::seconds(timeoutSecs)) {
-        BOOST_FAIL("Timeout waiting for proxy condition");
-      }
-    }
+    waitForCondition(std::move(predicate), timeoutSecs);
   }
 };
 
@@ -201,7 +193,6 @@ BOOST_AUTO_TEST_CASE(TestProxyGetInfo) {
   auto proxyPort = proxy.port();
   ProxyTestClient client;
   client.connect(proxyPort);
-  pollAllWithProxy(5);
 
   uint64_t clientGPw = 0xDEADBEEF;
   client.sendGetInfo(clientGPw);
@@ -263,7 +254,6 @@ BOOST_AUTO_TEST_CASE(TestProxyMultipleClientsGetInfo) {
   ProxyTestClient c2;
   c1.connect(proxyPort);
   c2.connect(proxyPort);
-  pollAllWithProxy(5);
 
   uint64_t gpw1 = 0x1111, gpw2 = 0x2222;
   c1.sendGetInfo(gpw1);
@@ -327,19 +317,14 @@ BOOST_AUTO_TEST_CASE(TestProxyFullPoWFlow) {
 
   waitForProxy([&]() { return proxy.hasCachedInfo(); }, 10);
 
-  // Client mines a valid PoW using the test infrastructure.
-  TestNode clientMiner("ClientMiner", "127.0.0.1", 0);
-  registerNode(clientMiner);
-  clientMiner.createClientPoWEngine(serverNode.key, true);
-
+  // The engine of the server mines the PoW: one more engine proves nothing here.
   BOOST_TEST_MESSAGE("Client: Mining...");
-  auto powMsg = mineValidPoW(clientMiner, serverNode.key, 1, 0);
+  auto powMsg = mineValidPoW(serverNode, serverNode.key, 1, 0);
 
   // TCP client sends the PROVE_WORK through proxy.
   auto proxyPort = proxy.port();
   ProxyTestClient client;
   client.connect(proxyPort);
-  pollAllWithProxy(5);
 
   uint64_t clientGPw = 0xCAFE;
   client.sendProveWork(clientGPw, 0, powMsg.ckey, powMsg.hdata, powMsg.time,
@@ -434,7 +419,9 @@ BOOST_AUTO_TEST_CASE(TestProxyCachedGetInfo) {
 
   waitForProxy([&]() { return proxy.hasCachedInfo(); }, 10);
 
-  // Record server GET_INFO count after proxy warmup.
+  // Record server GET_INFO count after proxy warmup: each channel has asked.
+  waitForProxy([&]() { return proxy.readyChannelCount() == proxyCfg.numChannels; },
+               10);
   int baseGetInfo = serverNode.listener.stats.getInfo.load();
   BOOST_TEST_MESSAGE("Base getInfo count after warmup: " << baseGetInfo);
 
@@ -443,7 +430,6 @@ BOOST_AUTO_TEST_CASE(TestProxyCachedGetInfo) {
   // Client 1 sends GET_INFO — should be served from cache.
   ProxyTestClient c1;
   c1.connect(proxyPort);
-  pollAllWithProxy(5);
   c1.sendGetInfo(0x1111);
   waitForProxy([&]() { return c1.hasData(); }, 10);
   auto r1 = c1.recvMsg();
@@ -452,14 +438,15 @@ BOOST_AUTO_TEST_CASE(TestProxyCachedGetInfo) {
   // Client 2 also sends GET_INFO — also from cache.
   ProxyTestClient c2;
   c2.connect(proxyPort);
-  pollAllWithProxy(5);
   c2.sendGetInfo(0x2222);
   waitForProxy([&]() { return c2.hasData(); }, 10);
   auto r2 = c2.recvMsg();
   BOOST_TEST(r2[0] == minx::MINX_INFO);
 
-  // Server getInfo count should NOT have increased beyond warmup.
-  pollAllWithProxy(10);
+  // Server getInfo count should NOT have increased beyond warmup. The MESSAGE
+  // takes the way of a forwarded GET_INFO, and comes after it.
+  c2.sendMessage(0x3333, 0, {0x01});
+  waitForProxy([&]() { return serverNode.listener.stats.message >= 1; }, 10);
   int finalGetInfo = serverNode.listener.stats.getInfo.load();
   BOOST_TEST_MESSAGE("Final getInfo count: " << finalGetInfo << " (was "
                                              << baseGetInfo << ")");
@@ -503,12 +490,12 @@ BOOST_AUTO_TEST_CASE(TestProxyInitSwallowed) {
   // Client sends INIT through proxy.
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
 
   client.sendInit(0xBEEF);
 
-  // Poll plenty to give it time to propagate (if it were forwarded).
-  pollAllWithProxy(50);
+  // The MESSAGE takes the way of a forwarded INIT, and comes after it.
+  client.sendMessage(0xBEF0, 0, {0x01});
+  waitForProxy([&]() { return serverNode.listener.stats.message >= 1; }, 10);
 
   // Server should have received 0 INITs.
   BOOST_TEST(serverNode.listener.stats.init == 0);
@@ -563,7 +550,7 @@ BOOST_AUTO_TEST_CASE(TestProxyMaxClientsRejection) {
   // Client 2 should be rejected (maxClients=1).
   ProxyTestClient c2;
   c2.connect(proxyPort);
-  pollAllWithProxy(10);
+  waitForProxy([&]() { return c2.closedByProxy(); }, 10);
 
   // Proxy should still have only 1 client.
   BOOST_TEST(proxy.clientCount() == 1);
@@ -681,18 +668,18 @@ BOOST_AUTO_TEST_CASE(TestProxyMultipleConcurrentProveWork) {
 
   waitForProxy([&]() { return proxy.hasCachedInfo(); }, 10);
 
-  // Two miners produce valid PoWs.
-  TestNode miner1("Miner1", "127.0.0.1", 0);
-  TestNode miner2("Miner2", "127.0.0.1", 0);
-  registerNode(miner1);
-  registerNode(miner2);
-  miner1.createClientPoWEngine(serverNode.key, true);
-  miner2.createClientPoWEngine(serverNode.key, true);
-
+  // Two valid PoWs, for two client keys. The engine of the server mines both.
+  auto mineFor = [&](uint8_t client) {
+    minx::Hash ckey{};
+    ckey[0] = client;
+    auto pow = serverNode.minx->proveWork(ckey, {}, serverNode.key, 1);
+    BOOST_REQUIRE(pow.has_value());
+    return *pow;
+  };
   BOOST_TEST_MESSAGE("Mining PoW 1...");
-  auto pow1 = mineValidPoW(miner1, serverNode.key, 1, 0);
+  const auto pow1 = mineFor(1);
   BOOST_TEST_MESSAGE("Mining PoW 2...");
-  auto pow2 = mineValidPoW(miner2, serverNode.key, 1, 0);
+  const auto pow2 = mineFor(2);
 
   // Two TCP clients submit PoWs through proxy.
   auto proxyPort = proxy.port();
@@ -700,7 +687,6 @@ BOOST_AUTO_TEST_CASE(TestProxyMultipleConcurrentProveWork) {
   ProxyTestClient c2;
   c1.connect(proxyPort);
   c2.connect(proxyPort);
-  pollAllWithProxy(5);
 
   c1.sendProveWork(0xCAFE, 0, pow1.ckey, pow1.hdata, pow1.time, pow1.nonce,
                    pow1.solution);
@@ -776,7 +762,6 @@ BOOST_AUTO_TEST_CASE(TestProxyMessageRelay) {
 
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
 
   // Send MESSAGE with a payload.
   std::vector<uint8_t> payload = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
@@ -907,8 +892,22 @@ BOOST_AUTO_TEST_CASE(TestProxyStressManyClients) {
   waitForProxy([&]() { return messageCount.load() >= expectedAtServer; }, 30);
   BOOST_TEST(messageCount.load() == expectedAtServer);
 
-  // Drain any MESSAGE responses that arrived at clients.
-  pollAllWithProxy(20);
+  // Read all MESSAGE responses, so that none comes in the place of an INFO below.
+  const int expectedResponses = static_cast<int>(
+    minx::expectedDeliveries(expectedAtServer, PROXY_TEST_PACKET_LOSS_BPS));
+  int responses = 0;
+  waitForProxy(
+    [&]() {
+      for (auto& c : clients) {
+        while (c->hasData()) {
+          BOOST_TEST(c->recvMsg()[0] == minx::MINX_MESSAGE);
+          ++responses;
+        }
+      }
+      return responses >= expectedResponses;
+    },
+    30);
+  BOOST_TEST(responses == expectedResponses);
 
   // Disconnect half the clients, verify proxy tracks correctly.
   for (int i = 0; i < N / 2; ++i) {
@@ -918,12 +917,6 @@ BOOST_AUTO_TEST_CASE(TestProxyStressManyClients) {
     [&]() { return proxy.clientCount() == static_cast<size_t>(N - N / 2); },
     10);
   BOOST_TEST(proxy.clientCount() == static_cast<size_t>(N - N / 2));
-
-  // Drain any buffered MESSAGE responses from Phase 2.
-  for (int i = N / 2; i < N; ++i) {
-    while (clients[i]->hasData())
-      clients[i]->recvMsg();
-  }
 
   // Remaining clients still work (GET_INFO served from cache).
   for (int i = N / 2; i < N; ++i) {
@@ -984,7 +977,6 @@ BOOST_AUTO_TEST_CASE(TestProxyStressRapidConnectDisconnect) {
   for (int i = 0; i < CYCLES; ++i) {
     ProxyTestClient client;
     client.connect(proxyPort);
-    pollAllWithProxy(3);
 
     client.sendGetInfo(static_cast<uint64_t>(0x2000 + i));
     waitForProxy([&]() { return client.hasData(); }, 10);
@@ -993,7 +985,6 @@ BOOST_AUTO_TEST_CASE(TestProxyStressRapidConnectDisconnect) {
     BOOST_TEST(reply[0] == minx::MINX_INFO);
 
     client.close();
-    pollAllWithProxy(3);
   }
 
   // Proxy should be clean — 0 clients remaining.
@@ -1003,7 +994,6 @@ BOOST_AUTO_TEST_CASE(TestProxyStressRapidConnectDisconnect) {
   // One more client should work fine after the stress.
   ProxyTestClient finalClient;
   finalClient.connect(proxyPort);
-  pollAllWithProxy(5);
   finalClient.sendGetInfo(0xF1A1);
   waitForProxy([&]() { return finalClient.hasData(); }, 10);
   auto reply = finalClient.recvMsg();
@@ -1054,7 +1044,7 @@ BOOST_AUTO_TEST_CASE(TestProxyMaxClientsReconnectAfterSlotFrees) {
   // Third client should be rejected.
   ProxyTestClient c3;
   c3.connect(proxyPort);
-  pollAllWithProxy(10);
+  waitForProxy([&]() { return c3.closedByProxy(); }, 10);
   BOOST_TEST(proxy.clientCount() == 2);
   c3.close();
 
@@ -1114,23 +1104,24 @@ BOOST_AUTO_TEST_CASE(TestProxyMalformedMessage) {
   // Bad client sends various malformed messages.
   ProxyTestClient badClient;
   badClient.connect(proxyPort);
-  pollAllWithProxy(5);
 
   // 1-byte message (too short for any valid MINX message).
   uint8_t tiny[] = {0xFF};
   badClient.sendRaw(tiny, 1);
-  pollAllWithProxy(10);
 
   // Unknown message type with valid length.
   uint8_t unknown[] = {0x42, 0x00, 0x00, 0x00, 0x00,
                        0x00, 0x00, 0x00, 0x00, 0x00};
   badClient.sendRaw(unknown, sizeof(unknown));
-  pollAllWithProxy(10);
+
+  // The proxy has handled both when it answers the next one on this connection.
+  badClient.sendGetInfo(0xBAD);
+  waitForProxy([&]() { return badClient.hasData(); }, 10);
+  BOOST_TEST(badClient.recvMsg()[0] == minx::MINX_INFO);
 
   // Good client should still work fine.
   ProxyTestClient goodClient;
   goodClient.connect(proxyPort);
-  pollAllWithProxy(5);
 
   goodClient.sendGetInfo(0x600D);
   waitForProxy([&]() { return goodClient.hasData(); }, 10);
@@ -1167,15 +1158,18 @@ BOOST_AUTO_TEST_CASE(TestProxyClientDropsOversizedFrame) {
   std::vector<uint8_t> oversizedMessage(
     1 + minx::MinxMessage::SIZE + minx::MAX_DATA_SIZE + 1, 0x77);
   oversizedMessage[0] = minx::MINX_MESSAGE;
+  // The gpassword marks the last frame. All frames were handled when it came.
+  std::atomic<bool> last{false};
+  listener.onInfo = [&](const minx::SockAddr&, const minx::MinxInfo& m) {
+    if (m.gpassword == 1)
+      last = true;
+  };
+  info[9] = 0x01;
   sendFrame(oversizedInfo);
   sendFrame(oversizedMessage);
   sendFrame(info);
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (listener.stats.info < 1 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  BOOST_TEST(waitUntil([&]() { return last.load(); }));
   BOOST_TEST(listener.stats.info == 1);
   BOOST_TEST(listener.stats.message == 0);
   client.disconnect();
@@ -1193,10 +1187,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientNoticesClosedLinkAndReconnects) {
     acceptor.accept(proxySide);
     proxySide.close();
   }
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (client.isConnected() && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  BOOST_TEST(!client.isConnected());
+  BOOST_TEST(waitUntil([&]() { return !client.isConnected(); }));
 
   BOOST_REQUIRE(client.connect(acceptor.local_endpoint()));
   tcp::socket proxySide2(io);
@@ -1213,9 +1204,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientNoticesClosedLinkAndReconnects) {
                          static_cast<uint8_t>(info.size() & 0xFF)};
     asio::write(proxySide2, asio::buffer(header, 2));
     asio::write(proxySide2, asio::buffer(info));
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (listener.stats.info < 1 && std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    BOOST_TEST(waitUntil([&]() { return listener.stats.info >= 1; }));
     BOOST_TEST(listener.stats.info == 1);
   }
   client.disconnect();
@@ -1234,17 +1223,15 @@ BOOST_AUTO_TEST_CASE(TestProxyQueueBoundedPerClient) {
 
   ProxyTestClient client;
   client.connect(proxy.port());
+  BOOST_REQUIRE(waitUntil([&]() { return proxy.clientCount() == 1; }));
   constexpr size_t kFrames = 400;
   for (size_t i = 0; i < kFrames; ++i)
     client.sendMessage(i + 1, 0, std::vector<uint8_t>(16, 0x11));
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-  while (proxy.queuedCount() < kFrames &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  BOOST_TEST(proxy.queuedCount() > 0u);
-  BOOST_TEST(proxy.queuedCount() <= proxyCfg.maxQueuePerClient);
+  // The proxy sees the end of the connection after the last frame. The queue
+  // stays, because there is no sweep.
   client.close();
+  BOOST_REQUIRE(waitUntil([&]() { return proxy.clientCount() == 0; }));
+  BOOST_TEST(proxy.queuedCount() == proxyCfg.maxQueuePerClient);
   proxy.stop();
 }
 
@@ -1278,20 +1265,21 @@ BOOST_AUTO_TEST_CASE(TestProxyOversizedMessageDropped) {
 
   ProxyTestClient badClient;
   badClient.connect(proxyPort);
-  pollAllWithProxy(5);
   badClient.sendMessage(0x1234, 0x5678,
                         std::vector<uint8_t>(minx::MAX_DATA_SIZE + 1, 0xEE));
   std::vector<uint8_t> work;
   work.push_back(minx::MINX_PROVE_WORK);
   work.resize(1 + minx::MinxProveWork::SIZE + minx::MAX_DATA_SIZE + 1, 0);
   badClient.sendRaw(work.data(), work.size());
-  pollAllWithProxy(20);
 
-  BOOST_TEST(serverNode.listener.stats.message == 0);
+  // A good message on the same connection comes after both, and alone.
+  badClient.sendMessage(0x1235, 0, {0x01});
+  waitForProxy([&]() { return serverNode.listener.stats.message >= 1; }, 10);
+  BOOST_TEST(serverNode.listener.stats.message == 1);
+  BOOST_TEST(serverNode.minx->getLastError() == 0);
 
   ProxyTestClient goodClient;
   goodClient.connect(proxyPort);
-  pollAllWithProxy(5);
   goodClient.sendGetInfo(0x600D);
   waitForProxy([&]() { return goodClient.hasData(); }, 5);
   auto reply = goodClient.recvMsg();
@@ -1342,7 +1330,6 @@ BOOST_AUTO_TEST_CASE(TestProxyBurstMessagesFromSingleClient) {
 
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
 
   // Burst 100 messages.
   constexpr int N = 100;
@@ -1362,24 +1349,23 @@ BOOST_AUTO_TEST_CASE(TestProxyBurstMessagesFromSingleClient) {
   int expected = static_cast<int>(
     minx::expectedDeliveries(expectedAtServer, PROXY_TEST_PACKET_LOSS_BPS));
   int responsesRead = 0;
-  {
-    auto start = std::chrono::steady_clock::now();
-    while (true) {
-      pollAllWithProxy();
-      while (client.hasData()) {
-        auto reply = client.recvMsg();
-        BOOST_REQUIRE(reply.size() >= 18);
-        BOOST_TEST(reply[0] == minx::MINX_MESSAGE);
-        uint64_t spw;
-        std::memcpy(&spw, &reply[10], 8);
-        spw = boost::endian::big_to_native(spw);
-        BOOST_TEST((spw >= 0x3000u && spw < static_cast<uint64_t>(0x3000 + N)));
-        ++responsesRead;
-        start = std::chrono::steady_clock::now();
-      }
-      if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5))
-        break;
-    }
+  // A channel is ready again when its response came. So the proxy has handled all
+  // responses then, and the INFO for the client comes after the last one.
+  waitForProxy([&]() { return proxy.readyChannelCount() == proxyCfg.numChannels; },
+               10);
+  client.sendGetInfo(0x4000);
+  while (true) {
+    waitForProxy([&]() { return client.hasData(); }, 10);
+    auto reply = client.recvMsg();
+    BOOST_REQUIRE(reply.size() >= 18);
+    if (reply[0] == minx::MINX_INFO)
+      break;
+    BOOST_TEST(reply[0] == minx::MINX_MESSAGE);
+    uint64_t spw;
+    std::memcpy(&spw, &reply[10], 8);
+    spw = boost::endian::big_to_native(spw);
+    BOOST_TEST((spw >= 0x3000u && spw < static_cast<uint64_t>(0x3000 + N)));
+    ++responsesRead;
   }
   BOOST_TEST_MESSAGE("Burst: " << responsesRead << " of " << N
                                << " responses (expected " << expected << ")");
@@ -1431,7 +1417,6 @@ BOOST_AUTO_TEST_CASE(TestProxyInterleavedMessageTypes) {
 
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
 
   std::vector<uint8_t> payload = {0xAA, 0xBB};
 
@@ -1442,30 +1427,25 @@ BOOST_AUTO_TEST_CASE(TestProxyInterleavedMessageTypes) {
   client.sendGetInfo(0x5004);
   client.sendMessage(0x5005, 0, payload);
   client.sendInit(0x5006);
+  client.sendMessage(0x5007, 0, payload); // comes after the last INIT
 
-  // Wait for both GET_INFO responses (and drain any MESSAGE responses).
+  // Wait for the responses to both GET_INFOs and to all three MESSAGEs.
   int infoCount = 0;
   int msgResponseCount = 0;
-  auto start = std::chrono::steady_clock::now();
-  while (infoCount < 2 || msgResponseCount < 2) {
-    pollAllWithProxy();
-    if (client.hasData()) {
+  waitForProxy([&]() {
+    while (client.hasData()) {
       auto reply = client.recvMsg();
-      if (!reply.empty()) {
-        if (reply[0] == minx::MINX_INFO)
-          ++infoCount;
-        else if (reply[0] == minx::MINX_MESSAGE)
-          ++msgResponseCount;
-      }
+      if (reply.empty())
+        continue;
+      if (reply[0] == minx::MINX_INFO)
+        ++infoCount;
+      else if (reply[0] == minx::MINX_MESSAGE)
+        ++msgResponseCount;
     }
-    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30))
-      BOOST_FAIL("Timeout waiting for interleaved responses");
-  }
+    return infoCount >= 2 && msgResponseCount >= 3;
+  });
   BOOST_TEST(infoCount == 2);
-
-  // Wait for both MESSSAGEs to arrive at server.
-  waitForProxy([&]() { return messageCount >= 2; }, 10);
-  BOOST_TEST(messageCount >= 2);
+  BOOST_TEST(messageCount.load() == 3);
 
   // INITs should not have been forwarded.
   BOOST_TEST(serverNode.listener.stats.init == 0);
@@ -1501,8 +1481,9 @@ BOOST_AUTO_TEST_CASE(TestProxyChannelRecoveryAfterTimeout) {
 
   auto proxyCfg = testProxyConfig();
   proxyCfg.numChannels = 4;
-  proxyCfg.channelTimeout = std::chrono::seconds(1);
-  proxyCfg.sweepInterval = std::chrono::seconds(1);
+  proxyCfg.channelTimeout = std::chrono::milliseconds(100);
+  proxyCfg.ticketWait = std::chrono::milliseconds(20);
+  proxyCfg.sweepInterval = std::chrono::milliseconds(5);
   auto proxyListenEp =
     tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
   auto proxyUpstreamEp = boost::asio::ip::udp::endpoint(
@@ -1514,17 +1495,16 @@ BOOST_AUTO_TEST_CASE(TestProxyChannelRecoveryAfterTimeout) {
 
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
 
   // Send messages — these consume channels but get no responses.
   std::vector<uint8_t> payload = {0x01};
   for (int i = 0; i < 4; ++i) {
     client.sendMessage(static_cast<uint64_t>(0x6000 + i), 0, payload);
   }
-  pollAllWithProxy(5);
 
-  // All channels should be busy now.
-  BOOST_TEST(proxy.readyChannelCount() == 0u);
+  // All channels should be busy now. No new ticket can come, because this wait
+  // does not poll the server.
+  BOOST_REQUIRE(waitUntil([&]() { return proxy.readyChannelCount() == 0; }));
   BOOST_TEST_MESSAGE(
     "Ready channels after sending: " << proxy.readyChannelCount());
 
@@ -1533,6 +1513,10 @@ BOOST_AUTO_TEST_CASE(TestProxyChannelRecoveryAfterTimeout) {
   BOOST_TEST(proxy.readyChannelCount() == 4u);
   BOOST_TEST_MESSAGE(
     "Ready channels after recovery: " << proxy.readyChannelCount());
+  BOOST_TEST(serverNode.listener.stats.message == 4);
+
+  // The sweep forgets the four requests that got no response.
+  BOOST_TEST(waitUntil([&]() { return proxy.pendingCount() == 0; }));
 
   // Proxy should still be functional.
   client.sendGetInfo(0x7777);
@@ -1562,7 +1546,8 @@ BOOST_AUTO_TEST_CASE(TestProxyRefreshesIdleTickets) {
   auto proxyCfg = testProxyConfig();
   proxyCfg.packetLossBps = 0;
   proxyCfg.numChannels = 2;
-  proxyCfg.ticketRefresh = std::chrono::seconds(1);
+  proxyCfg.ticketRefresh = std::chrono::milliseconds(20);
+  proxyCfg.sweepInterval = std::chrono::milliseconds(5);
   const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
   const auto upstreamEp = boost::asio::ip::udp::endpoint(
     asio::ip::make_address("127.0.0.1"), serverNode.boundPort());
@@ -1602,7 +1587,9 @@ BOOST_AUTO_TEST_CASE(TestProxySilentRequestFreesItsChannel) {
   auto proxyCfg = testProxyConfig();
   proxyCfg.packetLossBps = 0;
   proxyCfg.numChannels = 1;
-  proxyCfg.channelTimeout = std::chrono::seconds(30);
+  proxyCfg.channelTimeout = std::chrono::minutes(10);
+  proxyCfg.ticketWait = std::chrono::milliseconds(20);
+  proxyCfg.sweepInterval = std::chrono::milliseconds(5);
   const auto listenEp = tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0);
   const auto upstreamEp = boost::asio::ip::udp::endpoint(
     asio::ip::make_address("127.0.0.1"), serverNode.boundPort());
@@ -1712,11 +1699,17 @@ BOOST_AUTO_TEST_CASE(TestProxyRejectsSpoofedInfoAndForwardsUpstreamProveWork) {
     proxyUdpAddr, {0, 0x1111, 0x2222, 9, attackerNode.key, {}});
   serverNode.minx->sendInfo(
     proxyUdpAddr, {0, 0x3333, 0x4444, 9, attackerNode.key, {}});
-  pollAllWithProxy(20);
+  pollAll(); // puts both on the wire
 
+  // Send a MESSAGE so upstream replies with MINX_PROVE_WORK; client must receive
+  // the forwarded MINX_PROVE_WORK cleanly. It comes to the proxy after both.
   ProxyTestClient client;
   client.connect(proxy.port());
-  pollAllWithProxy(5);
+  client.sendMessage(0x5555, 0, {0x01, 0x02});
+  waitForProxy([&]() { return client.hasData(); }, 10);
+  auto pwReply = client.recvMsg();
+  BOOST_REQUIRE(pwReply.size() >= 1 + minx::MinxProveWork::SIZE);
+  BOOST_CHECK_EQUAL(pwReply[0], minx::MINX_PROVE_WORK);
 
   client.sendGetInfo(0xABCD);
   waitForProxy([&]() { return client.hasData(); }, 10);
@@ -1727,14 +1720,6 @@ BOOST_AUTO_TEST_CASE(TestProxyRejectsSpoofedInfoAndForwardsUpstreamProveWork) {
   std::memcpy(gotKey.data(), &infoReply[18], 32);
   BOOST_CHECK_EQUAL_COLLECTIONS(gotKey.begin(), gotKey.end(),
                                 serverNode.key.begin(), serverNode.key.end());
-
-  // Now send a MESSAGE so upstream replies with MINX_PROVE_WORK; client must
-  // receive the forwarded MINX_PROVE_WORK cleanly.
-  client.sendMessage(0x5555, 0, {0x01, 0x02});
-  waitForProxy([&]() { return client.hasData(); }, 10);
-  auto pwReply = client.recvMsg();
-  BOOST_REQUIRE(pwReply.size() >= 1 + minx::MinxProveWork::SIZE);
-  BOOST_CHECK_EQUAL(pwReply[0], minx::MINX_PROVE_WORK);
 
   client.close();
   proxy.stop();
@@ -1750,8 +1735,9 @@ BOOST_AUTO_TEST_CASE(TestProxySweepClearsQueuedCountForClosedClient) {
   auto proxyCfg = testProxyConfig();
   proxyCfg.packetLossBps = 0;
   proxyCfg.numChannels = 1;
-  proxyCfg.sweepInterval = std::chrono::seconds(1);
-  proxyCfg.channelTimeout = std::chrono::seconds(10);
+  // The sweep leaves the open handshake alone, also on a slow machine.
+  proxyCfg.ticketWait = std::chrono::minutes(10);
+  proxyCfg.channelTimeout = std::chrono::minutes(10);
 
   minx::MinxProxy proxy(tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0),
                         silent.local_endpoint(), proxyCfg);
@@ -1761,20 +1747,13 @@ BOOST_AUTO_TEST_CASE(TestProxySweepClearsQueuedCountForClosedClient) {
   for (size_t i = 0; i < 10; ++i) {
     client.sendMessage(i + 1, 0, std::vector<uint8_t>(8, 0x22));
   }
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (proxy.queuedCount() < 10 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  BOOST_REQUIRE(waitUntil([&]() { return proxy.queuedCount() >= 10; }));
   BOOST_REQUIRE_EQUAL(proxy.queuedCount(), 10u);
 
-  // Disconnect client and wait for the 1s sweep to drop its queued entries.
+  // Disconnect client. One sweep drops its queued entries, and counts after it.
   client.close();
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (proxy.queuedCount() > 0 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  BOOST_REQUIRE(waitUntil([&]() { return proxy.clientCount() == 0; }));
+  proxy._testSweep();
   BOOST_CHECK_EQUAL(proxy.queuedCount(), 0u);
   BOOST_CHECK_EQUAL(proxy.clientCount(), 0u);
   BOOST_CHECK_EQUAL(proxy.pendingCount(), 1u); // initial handshake channel
@@ -1807,15 +1786,18 @@ BOOST_AUTO_TEST_CASE(TestProxyClientOversizedProveWorkAndDuplicatePowEngine) {
   oversizedPw[0] = minx::MINX_PROVE_WORK;
   std::vector<uint8_t> validPw(1 + minx::MinxProveWork::SIZE, 0);
   validPw[0] = minx::MINX_PROVE_WORK;
+  validPw[9] = 0x01; // gpassword 1 marks the last frame
 
+  std::atomic<bool> last{false};
+  listener.onProveWork = [&](const minx::SockAddr&,
+                             const minx::MinxProveWork& m, int) {
+    if (m.gpassword == 1)
+      last = true;
+  };
   sendFrame(oversizedPw);
   sendFrame(validPw);
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (listener.stats.proveWork < 1 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  BOOST_CHECK(waitUntil([&]() { return last.load(); }));
   BOOST_CHECK_EQUAL(listener.stats.proveWork, 1);
   client.disconnect();
 
@@ -1823,13 +1805,10 @@ BOOST_AUTO_TEST_CASE(TestProxyClientOversizedProveWorkAndDuplicatePowEngine) {
   minx::Hash key{};
   key[0] = 0x7E;
   client.createPoWEngine(key);
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-  while (!client.checkPoWEngine(key) &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
   BOOST_REQUIRE(client.checkPoWEngine(key));
+  const PoWEngine* engine = client._testPoWEngine();
   client.createPoWEngine(key); // duplicate key -> no-op
+  BOOST_CHECK(client._testPoWEngine() == engine);
   BOOST_CHECK(client.checkPoWEngine(key));
 }
 
@@ -1879,10 +1858,6 @@ BOOST_AUTO_TEST_CASE(TestProxyVerifyProveWorkRebuildsEngineOnKeyChange) {
   minx::MinxProxyClient miner(&dummyL, /*useDataset=*/false);
   auto mineFor = [&](const minx::Hash& skey) {
     miner.createPoWEngine(skey);
-    auto d = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (!miner.checkPoWEngine(skey) && std::chrono::steady_clock::now() < d) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
     BOOST_REQUIRE(miner.checkPoWEngine(skey));
     minx::Hash ckey{}, hdata{};
     ckey[0] = 0xAA;
@@ -1894,15 +1869,8 @@ BOOST_AUTO_TEST_CASE(TestProxyVerifyProveWorkRebuildsEngineOnKeyChange) {
   const auto pw1 = mineFor(key1);
   const auto pw2 = mineFor(key2);
 
-  // Wait for proxy's lazy PoWEngine for key1 to finish init and verify pw1.
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-  bool verified1 = false;
-  while (!verified1 && std::chrono::steady_clock::now() < deadline) {
-    verified1 = proxy.verifyProveWork(pw1);
-    if (!verified1)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  BOOST_REQUIRE(verified1);
+  // The first call builds the proxy's lazy PoWEngine for key1.
+  BOOST_REQUIRE(proxy.verifyProveWork(pw1));
   BOOST_TEST(!proxy.verifyProveWork(pw2));
 
   // Rotate upstream key to key2 and trigger channel re-handshake via gpassword=0.
@@ -1915,34 +1883,19 @@ BOOST_AUTO_TEST_CASE(TestProxyVerifyProveWorkRebuildsEngineOnKeyChange) {
   auto reply = client.recvMsg();
   BOOST_REQUIRE(!reply.empty());
 
-  // Wait until cached INFO reflects key2 (skey starts at byte 18 of MINX_INFO).
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  bool sawKey2 = false;
-  while (!sawKey2 && std::chrono::steady_clock::now() < deadline) {
-    pollAllWithProxy();
-    client.sendGetInfo(88);
-    waitForProxy([&]() { return client.hasData(); }, 5);
-    auto info = client.recvMsg();
-    if (info.size() >= 18 + 32 &&
-        std::memcmp(info.data() + 18, key2.data(), 32) == 0) {
-      sawKey2 = true;
-    } else {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-  }
-  BOOST_REQUIRE(sawKey2);
+  // The only channel is ready again when the new INFO came. The cached INFO
+  // reflects key2 then (skey starts at byte 18 of MINX_INFO).
+  waitForProxy([&]() { return proxy.readyChannelCount() == 1; }, 10);
+  client.sendGetInfo(88);
+  waitForProxy([&]() { return client.hasData(); }, 10);
+  auto info = client.recvMsg();
+  BOOST_REQUIRE(info.size() >= 18 + 32);
+  BOOST_REQUIRE(std::memcmp(info.data() + 18, key2.data(), 32) == 0);
   client.close();
 
   // verifyProveWork() must detect upstreamSkey_ changed, rebuild PoWEngine, and
   // now accept pw2 while rejecting pw1.
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-  bool verified2 = false;
-  while (!verified2 && std::chrono::steady_clock::now() < deadline) {
-    verified2 = proxy.verifyProveWork(pw2);
-    if (!verified2)
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  BOOST_TEST(verified2);
+  BOOST_TEST(proxy.verifyProveWork(pw2));
   BOOST_TEST(!proxy.verifyProveWork(pw1));
 
   proxy.stop();
@@ -2065,12 +2018,7 @@ BOOST_AUTO_TEST_CASE(TestProxyClientReconnectNoStaleReadOrPartialOpLeak) {
     both.insert(both.end(), f2.begin(), f2.end());
     asio::write(s1, asio::buffer(both));
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (client.isConnected() &&
-           std::chrono::steady_clock::now() < deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    BOOST_REQUIRE(!client.isConnected());
+    BOOST_REQUIRE(waitUntil([&]() { return !client.isConnected(); }));
     s1.close();
 
     // Immediately reconnect and send frame 3 on the new socket.
@@ -2080,15 +2028,10 @@ BOOST_AUTO_TEST_CASE(TestProxyClientReconnectNoStaleReadOrPartialOpLeak) {
     auto f3 = makeMsgFrame(round * 100 + 3, 'C');
     asio::write(s2, asio::buffer(f3));
 
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard lock(recMu);
-        if (receivedTags.size() >= 2 && receivedTags.back() == round * 100 + 3)
-          break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    waitUntil([&]() {
+      std::lock_guard lock(recMu);
+      return receivedTags.size() >= 2 && receivedTags.back() == round * 100 + 3;
+    });
 
     {
       std::lock_guard lock(recMu);
@@ -2115,14 +2058,25 @@ BOOST_AUTO_TEST_CASE(TestProxyClientReconnectNoStaleReadOrPartialOpLeak) {
     tcp::socket s1(io);
     acceptor.accept(s1);
 
-    // Send just 1 byte of the 2-byte length header so asio::async_read's
-    // composed read_op reads 1 byte and waits for the 2nd byte!
-    const uint8_t oneByte[1] = {0x00};
-    asio::write(s1, asio::buffer(oneByte, 1));
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Send a frame, and in the same write just 1 byte of the next 2-byte length
+    // header. When the frame came, asio::async_read's composed read_op reads the
+    // 1 byte and waits for the 2nd byte!
+    auto f0 = makeMsgFrame(8000 + round, 'Y');
+    f0.push_back(0x00);
+    asio::write(s1, asio::buffer(f0));
+    waitUntil([&]() {
+      std::lock_guard lock(recMu);
+      return !receivedTags.empty();
+    });
 
     client.disconnect();
     s1.close();
+    {
+      std::lock_guard lock(recMu);
+      BOOST_REQUIRE_EQUAL(receivedTags.size(), 1u);
+      BOOST_TEST(receivedTags[0] == 8000 + round);
+      receivedTags.clear();
+    }
 
     // Reconnect and send a clean frame — must arrive completely uncorrupted!
     BOOST_REQUIRE(client.connect(ep));
@@ -2132,15 +2086,10 @@ BOOST_AUTO_TEST_CASE(TestProxyClientReconnectNoStaleReadOrPartialOpLeak) {
     auto f = makeMsgFrame(expectedTag, 'Z');
     asio::write(s2, asio::buffer(f));
 
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (std::chrono::steady_clock::now() < deadline) {
-      {
-        std::lock_guard lock(recMu);
-        if (!receivedTags.empty())
-          break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    waitUntil([&]() {
+      std::lock_guard lock(recMu);
+      return !receivedTags.empty();
+    });
     {
       std::lock_guard lock(recMu);
       BOOST_REQUIRE_EQUAL(receivedTags.size(), 1u);

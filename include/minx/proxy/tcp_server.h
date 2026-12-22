@@ -17,6 +17,7 @@
 
 #include <boost/asio.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -96,6 +97,12 @@ public:
   boost::asio::io_context& io() { return io_; }
   uint16_t port() const { return port_; }
 
+  // For tests: how many accepts failed, and the pause before the next accept.
+  size_t _testAcceptErrors() const { return acceptErrors_; }
+  void _testSetAcceptRetry(std::chrono::milliseconds pause) {
+    acceptRetryPause_ = pause;
+  }
+
   // Possible TODO: optional read/idle timeout per TcpSession and optional
   // per-IP connection cap if TcpServer is exposed directly to hostile public
   // traffic without a front proxy. Not enabled by default because
@@ -114,6 +121,8 @@ private:
   size_t maxClients_;
   size_t maxMsgSize_;
   uint16_t port_ = 0;
+  size_t acceptErrors_ = 0;
+  std::chrono::milliseconds acceptRetryPause_{100};
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   std::unordered_set<TcpSessionPtr> sessions_;
 };

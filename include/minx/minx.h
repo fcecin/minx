@@ -600,6 +600,9 @@ public:
    */
   void closeSocket(bool shouldPoll = true);
 
+  /** True while closeSocket() runs. For tests. */
+  bool _testSocketClosing() const { return socketClosing_; }
+
   /**
    * Send INIT message.
    * @param addr Remote UDP socket receiver address.

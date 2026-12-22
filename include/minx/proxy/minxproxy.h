@@ -61,20 +61,20 @@ struct MinxProxyConfig {
   size_t numChannels = 8;
 
   /** How long a request waits for its response. */
-  std::chrono::seconds channelTimeout{10};
+  std::chrono::milliseconds channelTimeout = std::chrono::seconds(10);
 
   /** How long a channel waits for the ticket in a response. A server can leave
    *  a request with no response. After this time the channel gets a ticket with
    *  a new handshake, and the request goes on waiting. */
-  std::chrono::seconds ticketWait{2};
+  std::chrono::milliseconds ticketWait = std::chrono::seconds(2);
 
   /** Age at which the ticket of an idle channel is replaced. A MINX node keeps
    *  a ticket that it gave for at least 60 s, and drops a message that spends
    *  an older one. */
-  std::chrono::seconds ticketRefresh{30};
+  std::chrono::milliseconds ticketRefresh = std::chrono::seconds(30);
 
   /** Sweep interval for checking channel timeouts and cleaning queues. */
-  std::chrono::seconds sweepInterval{1};
+  std::chrono::milliseconds sweepInterval = std::chrono::seconds(1);
 
   /** Maximum queued requests waiting for a channel (0 = unlimited). */
   size_t maxQueueSize = 0;
@@ -133,6 +133,9 @@ public:
   size_t queuedCount() const { return queued_.load(); }
   uint16_t port() const { return server_.port(); }
   size_t readyChannelCount() const;
+
+  /** Make one sweep now, and return when it is done. For tests. */
+  void _testSweep();
 
   /**
    * Verify a PoW solution by computing the RandomX hash and comparing.
@@ -200,6 +203,7 @@ private:
   void forwardProveWork(const TcpSessionPtr& session, MinxProveWork&& msg);
   void buildAndSendInfo(const TcpSessionPtr& session, uint64_t clientGPassword);
   void scheduleSweep();
+  void sweep();
 
   boost::asio::io_context io_;
   MinxProxyConfig config_;

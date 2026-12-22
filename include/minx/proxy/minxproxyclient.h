@@ -90,6 +90,9 @@ public:
   /** Check if the PoW engine exists and is ready. */
   bool checkPoWEngine(const Hash& key);
 
+  /** The engine in use, or null. For tests. */
+  const PoWEngine* _testPoWEngine() const { return powEngine_.get(); }
+
   /**
    * Mine a RandomX hash (synchronous, blocks until found or maxIters).
    * Same interface as Minx::proveWork().

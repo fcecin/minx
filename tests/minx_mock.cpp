@@ -46,9 +46,9 @@ void TestNode::createPoWEngine(const minx::Hash& engineKey,
                               << "...");
   auto start_time = std::chrono::high_resolution_clock::now();
   minx->createPoWEngine(engineKey);
-  while (!minx->checkPoWEngine(engineKey)) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  if (!waitUntil([&]() { return minx->checkPoWEngine(engineKey); },
+                 std::chrono::minutes(10)))
+    throw std::runtime_error("PoW engine is not ready");
   auto end_time = std::chrono::high_resolution_clock::now();
   auto duration_ms =
     std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time)
@@ -76,14 +76,19 @@ void TestNode::createClientPoWEngine(const minx::Hash& targetKey,
 void TestNode::startNetwork(int minDiff) {
   minx->setMinimumDifficulty(minDiff);
   boundPort_ = minx->openSocket(addr, netio, taskio);
+  if (boundPort_ != 0)
+    addr.port(boundPort_); // port 0 lets the system choose
 }
 
-void TestNode::poll() {
+bool TestNode::poll() {
+  bool any = false;
   bool net_busy, task_busy;
   do {
     net_busy = (netio.poll_one() > 0);
     task_busy = (taskio.poll_one() > 0);
+    any = any || net_busy || task_busy;
   } while (net_busy || task_busy);
+  return any;
 }
 
 void TestNode::processPoW() {
@@ -98,28 +103,55 @@ void MinxMockFixture::registerNode(TestNode& node) {
   activeNodes.push_back(&node);
 }
 
-void MinxMockFixture::pollAll(int cycles) {
-  for (int i = 0; i < cycles; ++i) {
-    for (auto* node : activeNodes) {
-      node->poll();
-      if (node->minx->checkPoWEngine(node->key)) {
-        node->processPoW();
-      }
+bool MinxMockFixture::pollAll() {
+  bool any = false;
+  for (auto* node : activeNodes) {
+    any = node->poll() || any;
+    if (node->minx->getVerifyPoWQueueSize() > 0 &&
+        node->minx->checkPoWEngine(node->key)) {
+      node->processPoW();
+      any = true;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
+  return any;
 }
 
 void MinxMockFixture::waitForCondition(std::function<bool()> predicate,
                                        int timeoutSecs) {
-  auto start = std::chrono::steady_clock::now();
+  using namespace std::chrono_literals;
+  const auto end =
+    std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSecs);
+  std::chrono::microseconds pause = 50us;
   while (!predicate()) {
-    pollAll();
-    if (std::chrono::steady_clock::now() - start >
-        std::chrono::seconds(timeoutSecs)) {
+    if (std::chrono::steady_clock::now() >= end) {
       throw std::runtime_error("Timeout waiting for condition");
     }
+    if (pollAll()) {
+      pause = 50us; // more work can come at once
+      continue;
+    }
+    // Only another thread can go on now: a proxy, a client or a PoW engine.
+    std::this_thread::sleep_for(pause);
+    pause = std::min<std::chrono::microseconds>(pause * 2, 2ms);
   }
+}
+
+void MinxMockFixture::fence(TestNode& node) {
+  // Each node puts its packets on the wire.
+  while (pollAll()) {
+  }
+  const auto loopback =
+    node.addr.address().is_v6()
+      ? minx::IPAddr(boost::asio::ip::address_v6::loopback())
+      : minx::IPAddr(boost::asio::ip::address_v4::loopback());
+  const minx::SockAddr to(loopback, node.boundPort());
+  boost::asio::io_context io;
+  boost::asio::ip::udp::socket sender(io, minx::SockAddr(to.protocol(), 0));
+  const int before = node.listener.fences;
+  node.listener.fencePort = sender.local_endpoint().port();
+  const std::array<uint8_t, 1> packet{0x00};
+  sender.send_to(boost::asio::buffer(packet), to);
+  waitForCondition([&]() { return node.listener.fences > before; }, 60);
 }
 
 minx::MinxProveWork MinxMockFixture::mineValidPoW(TestNode& miner,

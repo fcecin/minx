@@ -189,9 +189,10 @@ public:
 
   /**
    * Construct an IPFilter with a given depth and bucket flip timeout.
+   * `clock` is the clock of the flips; Defaults to `steady_clock`.
    */
-  IPFilter(size_t width, int durationSecs)
-      : ipv6_(width, durationSecs), ipv4_(width, durationSecs) {}
+  IPFilter(size_t width, int durationSecs, BucketClock clock = {})
+      : ipv6_(width, durationSecs, clock), ipv4_(width, durationSecs, clock) {}
 
   /**
    * Check if an IP address is flagged as a potential attacker.

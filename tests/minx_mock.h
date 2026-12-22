@@ -3,9 +3,34 @@
 
 #include <minx/minx.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace minx_test {
+
+// Looks at `cond` until it is true or `limit` passes. The limit only bounds a
+// failure, so it is generous. The first looks come quickly after each other.
+template <class F>
+bool waitUntil(F&& cond, std::chrono::steady_clock::duration limit =
+                           std::chrono::seconds(60)) {
+  const auto end = std::chrono::steady_clock::now() + limit;
+  std::chrono::steady_clock::duration pause = std::chrono::microseconds(50);
+  for (;;) {
+    if (cond())
+      return true;
+    if (std::chrono::steady_clock::now() >= end)
+      return false;
+    std::this_thread::sleep_for(pause);
+    pause = std::min<std::chrono::steady_clock::duration>(
+      pause * 2, std::chrono::milliseconds(2));
+  }
+}
 
 class MinxMockListener : public minx::MinxListener {
 public:
@@ -27,7 +52,16 @@ public:
   std::function<void(const minx::SockAddr&, uint8_t, const minx::Bytes&)>
     onApplication;
 
+  // The sender of MinxMockFixture::fence(). Its packet passes all filters.
+  std::atomic<uint16_t> fencePort{0};
+  std::atomic<int> fences{0};
+  bool isFence(const minx::SockAddr& addr) const {
+    return fencePort != 0 && addr.port() == fencePort;
+  }
+
   bool isConnected(const minx::SockAddr& addr) override {
+    if (isFence(addr))
+      return true;
     return onIsConnected ? onIsConnected(addr) : false;
   }
   void incomingInit(const minx::SockAddr& addr,
@@ -67,6 +101,10 @@ public:
   }
   void incomingApplication(const minx::SockAddr& addr, const uint8_t code,
                            const minx::Bytes& data) override {
+    if (isFence(addr)) {
+      ++fences;
+      return;
+    }
     stats.application++;
     if (onApplication)
       onApplication(addr, code, data);
@@ -103,7 +141,8 @@ struct TestNode {
     startNetwork(minDiff);
   }
 
-  void poll();
+  // Runs the handlers that are ready. Returns true if there was one.
+  bool poll();
   void processPoW();
 
 private:
@@ -118,8 +157,13 @@ struct MinxMockFixture {
   ~MinxMockFixture();
 
   void registerNode(TestNode& node);
-  void pollAll(int cycles = 1);
+  // One round of all nodes. Returns true if there was work.
+  bool pollAll();
   void waitForCondition(std::function<bool()> predicate, int timeoutSecs = 5);
+
+  // Returns when `node` has handled all that was sent to it before the call. A
+  // packet that did not come through by then was dropped, and is not late.
+  void fence(TestNode& node);
 
   minx::MinxProveWork mineValidPoW(TestNode& miner, const minx::Hash& targetKey,
                                    int diff, uint64_t spassword);

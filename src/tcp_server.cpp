@@ -203,7 +203,8 @@ void TcpServer::accept() {
         if (ec == asio::error::operation_aborted || !acceptor_.is_open())
           return;
         LOGERROR << "accept error" << SVAR(ec);
-        acceptRetry_.expires_after(std::chrono::milliseconds(100));
+        ++acceptErrors_;
+        acceptRetry_.expires_after(acceptRetryPause_);
         acceptRetry_.async_wait([this, alive](boost::system::error_code tec) {
           if (!tec && *alive) accept();
         });

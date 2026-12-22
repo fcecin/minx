@@ -12,7 +12,7 @@ BOOST_FIXTURE_TEST_SUITE(MinxMockValidationSuite, MinxMockFixture)
 BOOST_AUTO_TEST_CASE(TestFullHandshakeAndMining) {
   BOOST_TEST_MESSAGE("--- Starting Happy Path Test ---");
 
-  TestNode serverNode("Server", "127.0.0.1", 9000);
+  TestNode serverNode("Server", "127.0.0.1", 0);
   registerNode(serverNode);
   serverNode.startFull(false, 1);
 
@@ -31,7 +31,7 @@ BOOST_AUTO_TEST_CASE(TestFullHandshakeAndMining) {
     BOOST_TEST_MESSAGE("Server: Validated PROVE_WORK successfully!");
   };
 
-  TestNode clientNode("Client", "127.0.0.1", 9001);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
 
   clientNode.startNetwork(1);
@@ -59,10 +59,6 @@ BOOST_AUTO_TEST_CASE(TestFullHandshakeAndMining) {
 
   clientNode.createClientPoWEngine(capturedServerKey, true);
 
-  BOOST_TEST_MESSAGE("Client: Waiting for VM initialization...");
-  waitForCondition(
-    [&]() { return clientNode.minx->checkPoWEngine(capturedServerKey); }, 30);
-
   BOOST_TEST_MESSAGE("Client: Mining...");
   auto powMsg = mineValidPoW(clientNode, capturedServerKey, 1, 0);
 
@@ -80,11 +76,11 @@ BOOST_AUTO_TEST_CASE(TestFullHandshakeAndMining) {
 BOOST_AUTO_TEST_CASE(TestDoubleSpendRejection) {
   BOOST_TEST_MESSAGE("--- Starting Double Spend Test ---");
 
-  TestNode serverNode("Server", "127.0.0.1", 9000);
+  TestNode serverNode("Server", "127.0.0.1", 0);
   registerNode(serverNode);
   serverNode.startFull(false, 1);
 
-  TestNode clientNode("Client", "127.0.0.1", 9001);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork(1);
 
@@ -109,7 +105,7 @@ BOOST_AUTO_TEST_CASE(TestDoubleSpendRejection) {
   BOOST_TEST_MESSAGE("Client: Sending PoW #2 (Replay Attack)");
   clientNode.minx->sendProveWork(serverNode.addr, powMsg);
 
-  pollAll(10);
+  fence(serverNode);
 
   BOOST_TEST(serverNode.listener.stats.proveWork == 1,
              "Listener count should not increase for double spend");
@@ -125,11 +121,11 @@ BOOST_AUTO_TEST_CASE(TestBannedIP) {
 
   minx::MinxConfig cfg;
   cfg.trustLoopback = false;
-  TestNode serverNode("Server", "127.0.0.1", 9000, cfg);
+  TestNode serverNode("Server", "127.0.0.1", 0, cfg);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9001);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
 
@@ -140,7 +136,8 @@ BOOST_AUTO_TEST_CASE(TestBannedIP) {
   BOOST_TEST_MESSAGE("Client: Sending GET_INFO (Expect Silence)");
   clientNode.minx->sendGetInfo(serverNode.addr, {0, 0, {}});
 
-  pollAll(20);
+  // The fence comes from the banned prefix too, but the listener vouches for it.
+  fence(serverNode);
 
   BOOST_TEST(serverNode.listener.stats.getInfo == 0,
              "Banned IP should not trigger listener callbacks");
@@ -184,19 +181,21 @@ BOOST_AUTO_TEST_CASE(TestNoTrustLoopbackV4MappedSender) {
   minx::SockAddr serverV4(boost::asio::ip::make_address("127.0.0.1"),
                           serverNode.boundPort());
   clientNode.minx->sendMessage(serverV4, {0, 0, 0, {(char)0xAB}});
-  pollAll(20);
+  fence(serverNode);
 
   BOOST_TEST(serverNode.listener.stats.message == 0);
+  BOOST_TEST((serverNode.minx->getLastError() ==
+              minx::MINX_ERROR_NOT_CONNECTED));
 }
 
 BOOST_AUTO_TEST_CASE(TestApplicationMessage) {
   BOOST_TEST_MESSAGE("--- Starting App Message Test ---");
 
-  TestNode serverNode("Server", "127.0.0.1", 9000);
+  TestNode serverNode("Server", "127.0.0.1", 0);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9001);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
 
@@ -243,7 +242,7 @@ BOOST_AUTO_TEST_CASE(TestOversizedPayloadDropped) {
     pkt[0] = code;
     raw.send_to(boost::asio::buffer(pkt), serverAddr);
   }
-  BOOST_CHECK_NO_THROW(pollAll(30));
+  BOOST_CHECK_NO_THROW(fence(serverNode));
 
   auto& stats = serverNode.listener.stats;
   BOOST_TEST(stats.application == 0);
@@ -270,7 +269,7 @@ BOOST_AUTO_TEST_CASE(TestParallelPoWBurst) {
   const int TEST_DIFFICULTY = 1;
   const int NUM_THREADS = 16;
 
-  TestNode serverNode("Server", "127.0.0.1", 9000);
+  TestNode serverNode("Server", "127.0.0.1", 0);
 
   serverNode.startFull(false, TEST_DIFFICULTY);
   serverNode.minx->updatePoWSpendCache();
@@ -283,7 +282,7 @@ BOOST_AUTO_TEST_CASE(TestParallelPoWBurst) {
   std::vector<std::unique_ptr<TestNode>> fleet;
   for (int i = 0; i < NUM_EXTRA_CLIENTS; ++i) {
     auto node = std::make_unique<TestNode>("Bot_" + std::to_string(i),
-                                           "127.0.0.1", 9010 + i);
+                                           "127.0.0.1", 0);
 
     node->startNetwork(TEST_DIFFICULTY);
     fleet.push_back(std::move(node));
@@ -328,17 +327,15 @@ BOOST_AUTO_TEST_CASE(TestParallelPoWBurst) {
 
   BOOST_TEST_MESSAGE("Step 3: Ingesting packets (Network Only)...");
 
-  auto ingestStart = std::chrono::steady_clock::now();
-  while (std::chrono::steady_clock::now() - ingestStart <
-         std::chrono::seconds(1)) {
-
-    serverNode.poll();
-
-    for (auto& bot : fleet)
-      bot->poll();
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+  waitForCondition(
+    [&]() {
+      for (auto& bot : fleet)
+        bot->poll();
+      serverNode.poll();
+      return serverNode.minx->getVerifyPoWQueueSize() ==
+             static_cast<size_t>(TOTAL_EXPECTED);
+    },
+    60);
 
   BOOST_TEST_MESSAGE("Step 4: Launching " << NUM_THREADS
                                           << " parallel verifiers...");
@@ -388,11 +385,11 @@ BOOST_AUTO_TEST_CASE(TestSampledSpamBlocking) {
   cfg.spamSampleRate = 4;
   cfg.trustLoopback = true; // bypass tickets, but NOT spam (isConnected=false)
 
-  TestNode serverNode("Server", "127.0.0.1", 9100, cfg);
+  TestNode serverNode("Server", "127.0.0.1", 0, cfg);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9101);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
 
@@ -402,9 +399,7 @@ BOOST_AUTO_TEST_CASE(TestSampledSpamBlocking) {
     clientNode.minx->sendMessage(serverNode.addr, msg);
   }
 
-  waitForCondition([&]() { return serverNode.listener.stats.message >= 1; }, 3);
-
-  pollAll(50);
+  fence(serverNode);
 
   int received = serverNode.listener.stats.message;
   BOOST_TEST_MESSAGE("Received " << received << " / " << TOTAL);
@@ -416,19 +411,15 @@ BOOST_AUTO_TEST_CASE(TestNoSamplingWhenDisabled) {
   minx::MinxConfig cfg;
   cfg.spamThreshold = 2;
   cfg.spamSampleRate = 0;
-  cfg.trustLoopback = false;
+  cfg.trustLoopback = true; // bypass tickets, but NOT spam (isConnected=false)
 
-  TestNode serverNode("Server", "127.0.0.1", 9110, cfg);
+  TestNode serverNode("Server", "127.0.0.1", 0, cfg);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9111);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
-
-  serverNode.listener.onIsConnected = [](const minx::SockAddr&) {
-    return true;
-  };
 
   const int TOTAL = 200;
   for (int i = 0; i < TOTAL; ++i) {
@@ -436,9 +427,7 @@ BOOST_AUTO_TEST_CASE(TestNoSamplingWhenDisabled) {
     clientNode.minx->sendMessage(serverNode.addr, msg);
   }
 
-  waitForCondition([&]() { return serverNode.listener.stats.message >= 1; }, 3);
-
-  pollAll(50);
+  fence(serverNode);
 
   int received = serverNode.listener.stats.message;
   BOOST_TEST_MESSAGE("Received " << received << " / " << TOTAL);
@@ -452,11 +441,11 @@ BOOST_AUTO_TEST_CASE(TestInitStillFilteredIndependently) {
   cfg.spamSampleRate = 0;
   cfg.trustLoopback = false;
 
-  TestNode serverNode("Server", "127.0.0.1", 9120, cfg);
+  TestNode serverNode("Server", "127.0.0.1", 0, cfg);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9121);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
 
@@ -466,9 +455,7 @@ BOOST_AUTO_TEST_CASE(TestInitStillFilteredIndependently) {
     clientNode.minx->sendInit(serverNode.addr, msg);
   }
 
-  waitForCondition([&]() { return serverNode.listener.stats.init >= 1; }, 3);
-
-  pollAll(50);
+  fence(serverNode);
 
   int received = serverNode.listener.stats.init;
   BOOST_TEST_MESSAGE("INIT received " << received << " / " << TOTAL);
@@ -513,11 +500,11 @@ BOOST_AUTO_TEST_CASE(TestStdExtensionsBuilderDispatch) {
     BOOST_TEST(SE::readKey(shortBuf) == 0u);
   }
 
-  TestNode serverNode("Server", "127.0.0.1", 9200);
+  TestNode serverNode("Server", "127.0.0.1", 0);
   registerNode(serverNode);
   serverNode.startNetwork();
 
-  TestNode clientNode("Client", "127.0.0.1", 9201);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork();
 
@@ -614,12 +601,9 @@ BOOST_AUTO_TEST_CASE(TestStdExtensionsBuilderDispatch) {
     clientNode.minx->sendExtension(serverNode.addr, shortPkt);
   }
 
-  waitForCondition([&]() { return handlerACalls == 1 && handlerBCalls == 1; },
-                   5);
-
-  // Drain a few cycles to let any rogue callbacks land if the dispatcher
-  // is leaky.
-  pollAll(20);
+  // All four were handled then, so any rogue callbacks have landed if the
+  // dispatcher is leaky.
+  fence(serverNode);
 
   BOOST_TEST(handlerACalls == 1);
   BOOST_TEST(handlerBCalls == 1);
@@ -701,11 +685,8 @@ BOOST_AUTO_TEST_CASE(TestConcurrentMultiThreadSend) {
   for (auto& t : senders)
     t.join();
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (received.load() < kThreads * kPerThread &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  BOOST_TEST(waitUntil(
+    [&]() { return received.load() >= kThreads * kPerThread; }));
   BOOST_TEST(received.load() == kThreads * kPerThread);
 
   client.closeSocket(false);
@@ -725,10 +706,12 @@ BOOST_AUTO_TEST_CASE(TestConcurrentMultiThreadSend) {
 // scoring exercises atomic RecvSlot::busy_ acquire/release and spamSampleCounter_.
 BOOST_AUTO_TEST_CASE(TestSmallRecvRingMultiThreadTaskIO) {
   MinxMockListener srvListener;
-  std::atomic<int> received{0};
+  std::atomic<int> received{0}, badSize{0};
   srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
                                   const minx::Bytes& data) {
-    BOOST_TEST(data.size() == 2u);
+    // Four threads run this, and BOOST_TEST is for one thread.
+    if (data.size() != 2u)
+      ++badSize;
     ++received;
   };
 
@@ -764,12 +747,9 @@ BOOST_AUTO_TEST_CASE(TestSmallRecvRingMultiThreadTaskIO) {
     client.sendApplication(dst, {static_cast<char>(i & 0xFF), 0x55}, 0x11);
   }
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (received.load() < kPackets &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
+  BOOST_TEST(waitUntil([&]() { return received.load() >= kPackets; }));
   BOOST_TEST(received.load() == kPackets);
+  BOOST_TEST(badSize.load() == 0);
 
   client.closeSocket(false);
   cliNet.stop();
@@ -792,15 +772,17 @@ BOOST_AUTO_TEST_CASE(TestCloseSocketHasNoFixedPause) {
   minx::Minx node(&listener, minx::MinxConfig{.trustLoopback = true});
   minx::IOContext net, task;
   const minx::SockAddr any(boost::asio::ip::make_address("127.0.0.1"), 0);
-  const auto start = std::chrono::steady_clock::now();
+  // A loaded machine can slow some of them, but a fixed pause is in each one.
+  auto quickest = std::chrono::steady_clock::duration::max();
   for (int i = 0; i < 50; ++i) {
     BOOST_REQUIRE(node.openSocket(any, net, task) > 0);
+    const auto start = std::chrono::steady_clock::now();
     node.closeSocket(true);
+    quickest = std::min(quickest, std::chrono::steady_clock::now() - start);
     net.restart();
     task.restart();
   }
-  BOOST_TEST((std::chrono::steady_clock::now() - start <
-              std::chrono::milliseconds(250)));
+  BOOST_TEST((quickest < std::chrono::milliseconds(5)));
 }
 
 // The owner can stop its contexts before it closes the socket, or destroys the node.
@@ -926,27 +908,23 @@ BOOST_AUTO_TEST_CASE(TestOnReceivePacketThrowClearsSlotBusy) {
 
   // Packet 1 triggers the throw inside onReceivePacket().
   raw.send_to(boost::asio::buffer(pkt), dst);
-  bool caught = false;
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!caught && std::chrono::steady_clock::now() < deadline) {
+  const bool caught = waitUntil([&]() {
     try {
       netio.poll();
     } catch (const std::runtime_error&) {
-      caught = true;
+      return true;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+    return false;
+  });
   BOOST_REQUIRE(caught);
 
   // Packet 2 must reuse slot 0 and be delivered cleanly (not stuck on 1ms retry).
   raw.send_to(boost::asio::buffer(pkt), dst);
-  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (listener.apps.load() < 1 &&
-         std::chrono::steady_clock::now() < deadline) {
+  waitUntil([&]() {
     netio.poll();
     taskio.poll();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
+    return listener.apps.load() >= 1;
+  });
   BOOST_TEST(listener.apps.load() == 1);
   srv.closeSocket(true);
 }
@@ -957,7 +935,6 @@ BOOST_AUTO_TEST_CASE(TestOnReceivePacketThrowClearsSlotBusy) {
 // closeSocket(true) polling thread).
 BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
   std::atomic<bool> handlerEntered{false};
-  std::atomic<bool> allowSend{false};
   std::atomic<int> sendsAttempted{0};
 
   MinxMockListener srvListener;
@@ -966,9 +943,7 @@ BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
   srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
                                   const minx::Bytes&) {
     handlerEntered.store(true, std::memory_order_release);
-    while (!allowSend.load(std::memory_order_acquire)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    waitUntil([&]() { return srv._testSocketClosing(); });
     // 3 sends while closeSocket() holds socketStateMutex_ and socketClosing_==true.
     // Without the pre-lock check, this stalls 3 * 3s = 9s!
     for (int i = 0; i < 3; ++i) {
@@ -991,19 +966,8 @@ BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
   const std::array<uint8_t, 2> pkt{0x05, 0x33};
   raw.send_to(boost::asio::buffer(pkt), dst);
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!handlerEntered.load(std::memory_order_acquire) &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  BOOST_REQUIRE(handlerEntered.load());
-
-  // Release the handler's sends slightly after closeSocket() enters and sets
-  // socketClosing_ = true while holding exclusive socketStateMutex_.
-  std::thread releaser([&]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    allowSend.store(true, std::memory_order_release);
-  });
+  BOOST_REQUIRE(waitUntil(
+    [&]() { return handlerEntered.load(std::memory_order_acquire); }));
 
   const auto t0 = std::chrono::steady_clock::now();
   srv.closeSocket(/*shouldPoll=*/false);
@@ -1011,7 +975,6 @@ BOOST_AUTO_TEST_CASE(TestDoSocketSendDuringCloseSocketDoesNotStall) {
                            std::chrono::steady_clock::now() - t0)
                            .count();
 
-  releaser.join();
   netio.stop();
   taskio.stop();
   netT.join();
@@ -1031,12 +994,12 @@ BOOST_AUTO_TEST_CASE(TestVerifyPoWsHonorsIsConnectedOnBannedPrefix) {
   minx::MinxConfig cfg;
   cfg.trustLoopback = false; // allow banning 127.0.0.1 in ipFilter_
 
-  TestNode serverNode("Server", "127.0.0.1", 9260, cfg);
+  TestNode serverNode("Server", "127.0.0.1", 0, cfg);
   registerNode(serverNode);
   serverNode.startFull(/*fullMode=*/false, /*difficulty=*/1);
   serverNode.minx->updatePoWSpendCache();
 
-  TestNode clientNode("Client", "127.0.0.1", 9261);
+  TestNode clientNode("Client", "127.0.0.1", 0);
   registerNode(clientNode);
   clientNode.startNetwork(/*difficulty=*/1);
 
@@ -1062,13 +1025,11 @@ BOOST_AUTO_TEST_CASE(TestVerifyPoWsHonorsIsConnectedOnBannedPrefix) {
   };
 
   auto pollNetworkUntilQueued = [&]() {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (serverNode.minx->getVerifyPoWQueueSize() < 1 &&
-           std::chrono::steady_clock::now() < deadline) {
+    waitUntil([&]() {
       clientNode.poll();
       serverNode.poll();
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+      return serverNode.minx->getVerifyPoWQueueSize() >= 1;
+    });
   };
 
   // 1) Connected peer on a banned prefix: packet enters work queue AND
