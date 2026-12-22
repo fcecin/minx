@@ -778,51 +778,42 @@ Minx::proveWork(const Hash& myKey, const Hash& hdata, const Hash& targetKey,
     numThreads = std::max(std::thread::hardware_concurrency(),
                           static_cast<unsigned int>(1));
   }
-  std::vector<std::thread> threads;
-  threads.reserve(numThreads);
-  for (int i = 0; i < numThreads; ++i) {
-    threads.emplace_back([&, i]() {
-      auto releaser = engine_ptr->getVM();
-      randomx_vm* vm = releaser.vm();
-      if (!vm) {
-        return;
-      }
-      while (true) {
-        uint64_t nonce = nonce_counter.fetch_add(1, std::memory_order_relaxed);
-        if (solution_found.load(std::memory_order_relaxed) ||
-            nonce >= maxNonce) {
-          break;
-        }
-
-        const uint64_t time = getSecsSinceEpoch();
-
-        minx::ArrayBuffer<HASH_INPUT_SIZE> input_buffer;
-        input_buffer.put(myKey);
-        input_buffer.put(hdata);
-        input_buffer.put(time);
-        input_buffer.put(nonce);
-        Hash solution_hash;
-        randomx_calculate_hash(vm, input_buffer.getBackingSpan().data(),
-                               input_buffer.getSize(), solution_hash.data());
-
-        if (getDifficulty(solution_hash) >= difficulty) {
-          bool already_found =
-            solution_found.exchange(true, std::memory_order_acq_rel);
-          if (!already_found) {
-            std::lock_guard<std::mutex> lock(result_mutex);
-            result.emplace(MinxProveWork{
-              0, 0, 0, myKey, hdata, time, nonce, solution_hash, {}});
-          }
-          break;
-        }
-      }
-    });
-  }
-  for (auto& t : threads) {
-    if (t.joinable()) {
-      t.join();
+  runOnThreads(numThreads, [&]() {
+    auto releaser = engine_ptr->getVM();
+    randomx_vm* vm = releaser.vm();
+    if (!vm) {
+      return;
     }
-  }
+    while (true) {
+      uint64_t nonce = nonce_counter.fetch_add(1, std::memory_order_relaxed);
+      if (solution_found.load(std::memory_order_relaxed) ||
+          nonce >= maxNonce) {
+        break;
+      }
+
+      const uint64_t time = getSecsSinceEpoch();
+
+      minx::ArrayBuffer<HASH_INPUT_SIZE> input_buffer;
+      input_buffer.put(myKey);
+      input_buffer.put(hdata);
+      input_buffer.put(time);
+      input_buffer.put(nonce);
+      Hash solution_hash;
+      randomx_calculate_hash(vm, input_buffer.getBackingSpan().data(),
+                             input_buffer.getSize(), solution_hash.data());
+
+      if (getDifficulty(solution_hash) >= difficulty) {
+        bool already_found =
+          solution_found.exchange(true, std::memory_order_acq_rel);
+        if (!already_found) {
+          std::lock_guard<std::mutex> lock(result_mutex);
+          result.emplace(MinxProveWork{
+            0, 0, 0, myKey, hdata, time, nonce, solution_hash, {}});
+        }
+        break;
+      }
+    }
+  });
   return result;
 }
 

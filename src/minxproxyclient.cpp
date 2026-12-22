@@ -187,49 +187,40 @@ std::optional<MinxProveWork> MinxProxyClient::proveWork(
   if (numThreads <= 0)
     numThreads = std::max(std::thread::hardware_concurrency(), 1u);
 
-  std::vector<std::thread> threads;
-  threads.reserve(numThreads);
+  runOnThreads(numThreads, [&]() {
+    auto releaser = powEngine_->getVM();
+    randomx_vm* vm = releaser.vm();
+    if (!vm)
+      return;
 
-  for (int i = 0; i < numThreads; ++i) {
-    threads.emplace_back([&]() {
-      auto releaser = powEngine_->getVM();
-      randomx_vm* vm = releaser.vm();
-      if (!vm)
-        return;
+    while (true) {
+      uint64_t nonce = nonce_counter.fetch_add(1, std::memory_order_relaxed);
+      if (solution_found.load(std::memory_order_relaxed) || nonce >= maxNonce)
+        break;
 
-      while (true) {
-        uint64_t nonce = nonce_counter.fetch_add(1, std::memory_order_relaxed);
-        if (solution_found.load(std::memory_order_relaxed) || nonce >= maxNonce)
-          break;
+      const uint64_t time = getSecsSinceEpoch();
 
-        const uint64_t time = getSecsSinceEpoch();
+      ArrayBuffer<HASH_INPUT_SIZE> input;
+      input.put(myKey);
+      input.put(hdata);
+      input.put(time);
+      input.put(nonce);
+      Hash solution_hash;
+      randomx_calculate_hash(vm, input.getBackingSpan().data(),
+                             input.getSize(), solution_hash.data());
 
-        ArrayBuffer<HASH_INPUT_SIZE> input;
-        input.put(myKey);
-        input.put(hdata);
-        input.put(time);
-        input.put(nonce);
-        Hash solution_hash;
-        randomx_calculate_hash(vm, input.getBackingSpan().data(),
-                               input.getSize(), solution_hash.data());
-
-        if (getDifficulty(solution_hash) >= difficulty) {
-          bool already =
-            solution_found.exchange(true, std::memory_order_acq_rel);
-          if (!already) {
-            std::lock_guard<std::mutex> lock(result_mutex);
-            result.emplace(MinxProveWork{
-              0, 0, 0, myKey, hdata, time, nonce, solution_hash, {}});
-          }
-          break;
+      if (getDifficulty(solution_hash) >= difficulty) {
+        bool already =
+          solution_found.exchange(true, std::memory_order_acq_rel);
+        if (!already) {
+          std::lock_guard<std::mutex> lock(result_mutex);
+          result.emplace(MinxProveWork{
+            0, 0, 0, myKey, hdata, time, nonce, solution_hash, {}});
         }
+        break;
       }
-    });
-  }
-
-  for (auto& t : threads)
-    if (t.joinable())
-      t.join();
+    }
+  });
 
   return result;
 }

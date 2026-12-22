@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -101,5 +102,16 @@ private:
   std::string instanceName_;
   std::string _instanceName(int) const { return instanceName_; }
 };
+
+namespace minx {
+
+/**
+ * Run `work` on `numThreads` new threads, and wait for all of them. When the
+ * system refuses one, `work` runs on those that it gave. Throws when there is
+ * none.
+ */
+void runOnThreads(int numThreads, const std::function<void()>& work);
+
+} // namespace minx
 
 #endif

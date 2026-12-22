@@ -4,11 +4,15 @@
 #include <minx/powengine.h>
 
 #include "minx_mock.h"
+#include "no_new_threads.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <system_error>
 #include <thread>
 
 BOOST_AUTO_TEST_SUITE(PoWEngineSuite)
@@ -68,5 +72,27 @@ BOOST_AUTO_TEST_CASE(TestInitializeErrorPreservesMessageAndReleaserNonCopyable) 
   BOOST_TEST(engine.hasError() == true);
   BOOST_TEST(!engine.getErrorMessage().empty());
 }
+
+#ifdef __GLIBC__
+// A search asks for one thread for each core, and the system can refuse some of
+// them. The work runs on those that it gave.
+BOOST_AUTO_TEST_CASE(TestWorkRunsOnTheThreadsThatTheSystemGives) {
+  std::atomic<int> ran{0};
+  std::optional<minx_test::NoNewThreads> none;
+  minx::runOnThreads(100'000, [&]() {
+    if (ran++ == 0)
+      none.emplace();
+  });
+  BOOST_TEST(ran >= 1);
+  BOOST_TEST(ran < 100'000);
+
+  // With no thread at all there is nothing to wait for.
+  ran = 0;
+  BOOST_CHECK_THROW(minx::runOnThreads(2, [&]() { ++ran; }), std::system_error);
+  none.reset();
+  minx::runOnThreads(2, [&]() { ++ran; });
+  BOOST_TEST(ran == 2);
+}
+#endif
 
 BOOST_AUTO_TEST_SUITE_END()

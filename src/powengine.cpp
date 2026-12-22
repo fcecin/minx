@@ -300,3 +300,21 @@ void PoWEngine::move_from(PoWEngine&& other) {
   other.instanceName_.clear();
   other.error_message_.clear();
 }
+
+void minx::runOnThreads(int numThreads, const std::function<void()>& work) {
+  std::vector<std::thread> threads;
+  threads.reserve(numThreads);
+  try {
+    for (int i = 0; i < numThreads; ++i) {
+      threads.emplace_back(std::cref(work));
+    }
+  } catch (const std::exception&) {
+    // To destroy a thread that runs would end the process.
+    if (threads.empty()) {
+      throw;
+    }
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+}
