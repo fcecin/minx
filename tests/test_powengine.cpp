@@ -44,7 +44,8 @@ BOOST_AUTO_TEST_CASE(TestDestroyQueuedPoWEngineDoesNotCrash) {
   BOOST_TEST(m.destroyPoWEngine(k2) == true);
   m.createPoWEngine(k3);
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  // Two debug builds of a RandomX cache take over 10 s on a busy machine.
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
   while (!m.checkPoWEngine(k3) &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
