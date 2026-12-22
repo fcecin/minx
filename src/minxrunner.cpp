@@ -70,7 +70,11 @@ void MinxRunner::stop() {
   }
 
   LOGTRACE << "stop stopping";
-  running_ = false;
+  {
+    std::lock_guard<std::mutex> powLock(powMutex_);
+    running_ = false;
+  }
+  powWake_.notify_all();
 
   this->closeSocket(false);
 
@@ -108,7 +112,9 @@ void MinxRunner::powWorkerLoop() {
 
     // Prevents busy looping if no work is available.
     // But even if we had >0 work, yielding a bit helps with testing.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::unique_lock<std::mutex> powLock(powMutex_);
+    powWake_.wait_for(powLock, std::chrono::milliseconds(100),
+                      [this]() { return !running_; });
   }
   LOGTRACE << "powworker stopped";
 }

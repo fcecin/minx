@@ -3,6 +3,9 @@
 
 #include <minx/minx.h>
 
+#include <condition_variable>
+#include <mutex>
+
 namespace minx {
 
 /**
@@ -45,6 +48,8 @@ private:
 
   size_t powThreadCount_;
   std::vector<std::thread> powThreads_;
+  std::mutex powMutex_;
+  std::condition_variable powWake_; // stop() ends the pause of powWorkerLoop()
 
   std::atomic<bool> running_{false};
   std::mutex runnerMutex_;
