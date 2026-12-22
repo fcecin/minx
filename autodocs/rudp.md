@@ -451,8 +451,8 @@ Drop a single channel. SO_LINGER-shaped.
 
 **`timeout == 0` (default) — immediate (RST):**
 
-- If ESTABLISHED, emits a single HS_CLOSE to the peer (fire-and-
-  forget, no retry).
+- If ESTABLISHED, sends HS_CLOSE to the peer, and two copies of it after
+  250 ms and 2 s, because nothing acks it.
 - Pending bytes in `sendBuf` are dropped.
 - Fires `handler->onClosed(reason)`, drops Rudp's `shared_ptr` ref,
   erases the channel.

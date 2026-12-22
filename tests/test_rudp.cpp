@@ -1159,6 +1159,50 @@ BOOST_AUTO_TEST_CASE(TestRudpCloseEmitsHsCloseToPeer) {
   wire.clearQueue();
 }
 
+// The first HS_CLOSE gets lost. A copy ends the side of the peer, as a clean
+// close. A copy for a channel that ended does nothing.
+BOOST_AUTO_TEST_CASE(TestRudpALostCloseIsSentAgain) {
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(10);
+  cfg.rngSeed = 0xC105E3;
+  TestListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xC105E4;
+  TestListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(9970), bA = makeAddr(9971);
+  FakeWire wire(alice, aliceL, bob, bobL, aA, bA);
+
+  uint64_t now = 0;
+  auto h = aliceL.registerChannel(alice, bA, 1);
+  BOOST_REQUIRE(h);
+  aliceL.push(alice, bA, 1, B("hi"), true);
+  auto run = [&](uint64_t us) {
+    for (const uint64_t end = now + us; now < end; now += 10'000) {
+      alice.tick(now);
+      bob.tick(now);
+      wire.deliverAll(now);
+    }
+  };
+  run(100'000);
+  BOOST_REQUIRE(alice.isEstablished(bA, 1));
+
+  bob.closeChannel(aA, 1);
+  BOOST_REQUIRE_EQUAL(wire.pending(), 1u);
+  wire.clearQueue();                       // the first HS_CLOSE is lost
+  run(200'000);
+  BOOST_TEST(alice.isEstablished(bA, 1));
+  run(100'000);
+  BOOST_TEST(alice.channelCount(bA) == 0u);
+  BOOST_REQUIRE(h->closedReason.has_value());
+  BOOST_TEST(static_cast<int>(*h->closedReason) ==
+             static_cast<int>(Rudp::CloseReason::PEER_CLOSED));
+
+  run(3'000'000);                          // the last copy finds no channel
+  BOOST_TEST(aliceL.closedCount() == 1u);
+}
+
 // ---------------------------------------------------------------------------
 // 12b''. close() on a non-ESTABLISHED channel emits no HS_CLOSE.
 // Non-ESTABLISHED states have no mutually-known session_token, so the
@@ -6095,9 +6139,14 @@ BOOST_AUTO_TEST_CASE(TestRudpPtoProbesDoNotDefeatIdleGcOnRejectedIdleOpen) {
   BOOST_TEST(static_cast<int>(*h->closedReason) ==
              static_cast<int>(Rudp::CloseReason::IDLE));
 
-  // Verify no zombie packets after GC.
-  alice.tick(now += 1'000'000);
-  BOOST_TEST(wire.queue.empty());
+  // No probe goes on after the GC. Only the two copies of its HS_CLOSE go out.
+  size_t packetsAfterReap = 0;
+  for (int step = 0; step < 100; ++step) {
+    alice.tick(now += 50'000); // 5 s
+    packetsAfterReap += wire.queue.size();
+    wire.clearQueue();
+  }
+  BOOST_TEST(packetsAfterReap == 2u);
 }
 
 // Regression (Scan #2 L5): ACK-range pruning must only prune lower ranges that

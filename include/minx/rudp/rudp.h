@@ -205,7 +205,7 @@ public:
   enum HandshakeKind : uint8_t {
     HS_OPEN = 0x00,
     HS_ACCEPT = 0x01,
-    HS_CLOSE = 0x02, // teardown hint, fire-and-forget
+    HS_CLOSE = 0x02, // teardown hint, sent three times and never acked
   };
 
   // -----------------------------------------------------------------------
@@ -648,6 +648,14 @@ private:
     bool chargedToExisting = false;
   };
 
+  // An HS_CLOSE that goes out again. Nothing acks an HS_CLOSE, and a peer that
+  // misses it keeps its side of the channel until the idle time.
+  struct CloseAgain {
+    SockAddr peer;
+    uint32_t channelId = 0;
+    uint64_t sessionToken = 0;
+  };
+
   // -----------------------------------------------------------------------
   // Internal helpers (defined in rudp.cpp)
   // -----------------------------------------------------------------------
@@ -781,6 +789,7 @@ private:
   std::map<PendingOpenKey, PendingOpen> pendingOpensCur_;
   std::map<PendingOpenKey, PendingOpen> pendingOpensPrev_;
   uint64_t pendingOpenFlipUs_ = 0;
+  std::multimap<uint64_t, CloseAgain> closesAgain_; // by the time when due
   Listener* listener_; // mandatory, asserted non-null at construction
   Minx* minx_;         // optional, may be null
   Csprng rng_;

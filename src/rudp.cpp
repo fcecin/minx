@@ -69,6 +69,9 @@ constexpr size_t MAX_PACKETS_PER_EMIT = 64;
 constexpr uint64_t ZWP_MIN_US = 100'000ULL;  // 100 ms
 constexpr uint64_t ZWP_MAX_US = 2'000'000ULL; // 2 s
 
+// When an HS_CLOSE goes out again, counted from the first one.
+constexpr uint64_t CLOSE_AGAIN_US[] = {250'000ULL, 2'000'000ULL};
+
 // Wire body sizes (excluding 8-byte stdext routing key and 4-byte CRC trailer).
 constexpr size_t HANDSHAKE_HEADER_SIZE = 4 + 1;
 // channel_id(4) + kind(1) + nonce(8) + rate(4) + burst(4) + init_max_data(4) +
@@ -1420,6 +1423,8 @@ void Rudp::recomputeNextDeadline(uint64_t now_us) {
     heartbeatDeadlineUs_ = now_us + baseTickIntervalUs_;
   }
   uint64_t d = heartbeatDeadlineUs_;
+  if (!closesAgain_.empty())
+    d = std::min(d, closesAgain_.begin()->first);
   for (const auto& [_, peerState] : peers_) {
     for (const auto& [__, cs] : peerState.channels) {
       d = std::min(d, channelNextDeadlineUs(cs));
@@ -1506,6 +1511,13 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
     return;
 
   maybeFlipPendingOpens();
+
+  // A peer drops a copy for a channel that ended.
+  while (!closesAgain_.empty() && closesAgain_.begin()->first <= now_us) {
+    const CloseAgain c = closesAgain_.begin()->second;
+    closesAgain_.erase(closesAgain_.begin());
+    emitHandshakeCloseRaw(c.peer, c.channelId, c.sessionToken);
+  }
 
   // 0) Advance memory integrals up to now_us and snapshot keys so callbacks
   //    (onSend / onClosed) can safely register or close channels without
@@ -2701,6 +2713,9 @@ size_t Rudp::emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
 void Rudp::emitHandshakeClose(const SockAddr& peer, uint32_t channel_id,
                               ChannelState& cs) {
   emitHandshakeCloseRaw(peer, channel_id, cs.sessionToken, &cs);
+  for (const uint64_t after : CLOSE_AGAIN_US)
+    closesAgain_.emplace(currentTimeUs_ + after,
+                         CloseAgain{peer, channel_id, cs.sessionToken});
 }
 
 void Rudp::emitHandshakeCloseRaw(const SockAddr& peer, uint32_t channel_id,
