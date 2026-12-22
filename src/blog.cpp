@@ -156,6 +156,34 @@ void dim(bool d) {
   cfg.dim_log = d;
 }
 
+std::string printable(const std::string& s) {
+  static const char* kHex = "0123456789abcdef";
+  std::string out;
+  out.reserve(s.size());
+  const auto put = [&out](unsigned char c) {
+    out += "\\x";
+    out += kHex[c >> 4];
+    out += kHex[c & 0x0F];
+  };
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto c = static_cast<unsigned char>(s[i]);
+    if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if ((c < 0x20 && c != '\t') || c == 0x7F) {
+      put(c);
+    } else if (c == 0xC2 && i + 1 < s.size() &&
+               (static_cast<unsigned char>(s[i + 1]) & 0xE0) == 0x80) {
+      put(c); // U+0080 to U+009F are control characters too
+      put(static_cast<unsigned char>(s[++i]));
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
 void format_hex(std::ostream& os, const void* ptr, size_t size) {
   if (ptr && size > 0) {
     const uint8_t* data = static_cast<const uint8_t*>(ptr);
@@ -277,7 +305,7 @@ void init() {
       }
 
       auto msgRef = boost::log::extract<std::string>(kMessageAttrName, rec);
-      std::string msgStr = msgRef ? msgRef.get() : "";
+      std::string msgStr = msgRef ? printable(msgRef.get()) : "";
       size_t msgLen = msgStr.length();
 
       size_t currentLen = channelLen + msgLen;
@@ -303,10 +331,10 @@ void init() {
         }
         strm << " " << sev_color << name << RESET << "=" << VAL_C;
         if (auto val = boost::log::extract<std::string>(attr.first, rec)) {
-          strm << val.get();
+          strm << printable(val.get());
         } else if (auto val =
                      boost::log::extract<const char*>(attr.first, rec)) {
-          strm << (val.get() ? val.get() : "");
+          strm << printable(val.get() ? val.get() : "");
         } else if (auto val = boost::log::extract<std::array<uint8_t, 32>>(
                      attr.first, rec)) {
           strm << val.get();

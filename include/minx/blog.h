@@ -120,6 +120,11 @@ void turn_on();
 void dim(bool d);
 void init();
 
+// `s` with its control characters written as \n, \r and \xNN. A log line with a
+// text from outside (a file name, the error of a program) stays one line, and gives
+// no code to the terminal that shows it.
+std::string printable(const std::string& s);
+
 // Minimum severity level active anywhere (global or any module).
 // Doesn't need synchronization; a plain int is just faster.
 extern int fast_min_level;

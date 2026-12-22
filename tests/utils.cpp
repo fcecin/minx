@@ -2,8 +2,11 @@
 #include <minx/blog.h>
 #include <minx/types.h>
 
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -128,6 +131,29 @@ BOOST_AUTO_TEST_CASE(TestBlogTurnOffPersistsAcrossSetLevel) {
   blog::set_level(blog::default_log_level);
   const char* nullStr = nullptr;
   BOOST_TEST(blog::to_str(nullStr).empty());
+}
+
+BOOST_AUTO_TEST_CASE(TestBlogPrintable) {
+  BOOST_TEST(blog::printable("/p/\x1b]52;c;x\x07.lua") ==
+             "/p/\\x1b]52;c;x\\x07.lua");
+  BOOST_TEST(blog::printable("a\nERR b\r") == "a\\nERR b\\r");
+  BOOST_TEST(blog::printable("\xC2\x9B"
+                             "2J") == "\\xc2\\x9b2J");
+  BOOST_TEST(blog::printable("caf\xC3\xA9\tok\xC2") == "caf\xC3\xA9\tok\xC2");
+}
+
+// A text from outside stays on its log line, and gives no code to the terminal.
+BOOST_AUTO_TEST_CASE(TestConsoleLineTakesNoControlCodeOfAText) {
+  blog::init();
+  std::ostringstream lines;
+  std::streambuf* console = std::cout.rdbuf(lines.rdbuf());
+  const std::string name = "/p/x\nERR y\x1b[2J";
+  LOGERROR << "bad\nname" << SVAR(name);
+  std::cout.rdbuf(console);
+  const std::string text = lines.str();
+  BOOST_TEST(text.find("bad\\nname") != std::string::npos);
+  BOOST_TEST(text.find("/p/x\\nERR y\\x1b[2J") != std::string::npos);
+  BOOST_TEST(std::count(text.begin(), text.end(), '\n') == 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
