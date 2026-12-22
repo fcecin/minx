@@ -1488,13 +1488,7 @@ void Rudp::flush() {
     if (!cs)
       continue;
     if (cs->handshakeState == HandshakeState::OPEN_SENT) {
-      if (!cs->hasFirstHandshakeSent) {
-        cs->hasFirstHandshakeSent = true;
-        cs->firstHandshakeSentUs = currentTimeUs_;
-        cs->firstHandshakeClockValid = clockInitialized_;
-        cs->lastHandshakeAttemptUs = currentTimeUs_;
-        emitHandshake(peerAddr, channel_id, *cs, HS_OPEN);
-      }
+      startHandshake(peerAddr, channel_id, *cs);
     } else if (cs->handshakeState == HandshakeState::ESTABLISHED) {
       driveChannelSend(peerAddr, channel_id, *cs, MAX_PACKETS_PER_EMIT,
                        /*ignorePacing=*/true);
@@ -1504,6 +1498,34 @@ void Rudp::flush() {
   if (clockInitialized_) {
     recomputeNextDeadline(currentTimeUs_);
   }
+}
+
+void Rudp::sendIfQuiet(const SockAddr& peer, uint32_t channel_id) {
+  if (!config_.clock || dispatchDepth_ > 0)
+    return;
+  ChannelState* cs = findChannel(peer, channel_id);
+  if (!cs || cs->ackElicitingInFlight > 0)
+    return;
+  currentTimeUs_ = config_.clock();
+  initClockIfNeeded(currentTimeUs_);
+  updateMemoryIntegral(*cs);
+  if (cs->handshakeState == HandshakeState::OPEN_SENT) {
+    startHandshake(peer, channel_id, *cs);
+  } else if (cs->handshakeState == HandshakeState::ESTABLISHED) {
+    driveChannelSend(peer, channel_id, *cs, MAX_PACKETS_PER_EMIT);
+  }
+  foldChannelDeadline(*cs);
+}
+
+void Rudp::startHandshake(const SockAddr& peer, uint32_t channel_id,
+                          ChannelState& cs) {
+  if (cs.hasFirstHandshakeSent)
+    return;
+  cs.hasFirstHandshakeSent = true;
+  cs.firstHandshakeSentUs = currentTimeUs_;
+  cs.firstHandshakeClockValid = clockInitialized_;
+  cs.lastHandshakeAttemptUs = currentTimeUs_;
+  emitHandshake(peer, channel_id, cs, HS_OPEN);
 }
 
 void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
@@ -1615,13 +1637,7 @@ void Rudp::runHousekeepingAndTimers(uint64_t now_us) {
       continue;
     switch (cs->handshakeState) {
     case HandshakeState::OPEN_SENT:
-      if (!cs->hasFirstHandshakeSent) {
-        cs->hasFirstHandshakeSent = true;
-        cs->firstHandshakeSentUs = now_us;
-        cs->firstHandshakeClockValid = true;
-        cs->lastHandshakeAttemptUs = now_us;
-        emitHandshake(peerAddr, channel_id, *cs, HS_OPEN);
-      }
+      startHandshake(peerAddr, channel_id, *cs);
       break;
 
     case HandshakeState::ESTABLISHED: {

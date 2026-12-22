@@ -1814,4 +1814,58 @@ BOOST_AUTO_TEST_CASE(TestRudpStreamUnreadBytesCountAsMemory) {
   BOOST_TEST(after->memoryByteSeconds - before->memoryByteSeconds >= held * 10 - 1);
 }
 
+// With RudpConfig::clock, a write on a quiet channel leaves with no tick: the open,
+// a request, and its answer. A write with data in flight waits for the ACK or a tick.
+BOOST_AUTO_TEST_CASE(TestRudpStreamQuietWriteLeavesAtOnce) {
+  uint64_t now = 1000;
+  minx::RudpConfig cfg;
+  cfg.baseTickInterval = std::chrono::milliseconds(1);
+  cfg.clock = [&now] { return now; };
+  cfg.rngSeed = 0xA4E01;
+  StreamSideListener aliceL;
+  Rudp alice(&aliceL, cfg);
+  cfg.rngSeed = 0xA4E02;
+  StreamSideListener bobL;
+  Rudp bob(&bobL, cfg);
+
+  SockAddr aA = makeAddr(11260), bA = makeAddr(11261);
+  StreamWire wire(alice, aliceL, bob, bobL, aA, bA);
+  boost::asio::io_context io;
+  auto aliceStream = std::make_shared<RudpStream>(io.get_executor());
+  auto bobStream = std::make_shared<RudpStream>(io.get_executor());
+  wire.bindStreams(aliceStream, bobStream, 1);
+
+  auto say = [&](RudpStream& from, RudpStream& to, const std::string& text) {
+    std::string got(text.size(), ' ');
+    bool done = false;
+    boost::asio::async_read(to, boost::asio::buffer(got),
+                            [&](const boost::system::error_code& ec, std::size_t) { done = !ec; });
+    boost::asio::async_write(from, boost::asio::buffer(text),
+                             [](const boost::system::error_code&, std::size_t) {});
+    wire.deliverAll(now);
+    drainAsio(io);
+    return done && got == text;
+  };
+  BOOST_TEST(say(*aliceStream, *bobStream, "open"));
+  BOOST_TEST(say(*bobStream, *aliceStream, "hello"));
+  BOOST_TEST(say(*aliceStream, *bobStream, "request"));
+  BOOST_TEST(say(*bobStream, *aliceStream, "answer"));
+
+  auto write = [&](const std::string& text) {
+    boost::asio::async_write(*aliceStream, boost::asio::buffer(text),
+                             [](const boost::system::error_code&, std::size_t) {});
+    drainAsio(io);
+    return wire.pending();
+  };
+  BOOST_TEST(write("one") == 1u);
+  BOOST_TEST(write("two") == 1u);
+  BOOST_TEST(write("three") == 1u);
+  now += 1000;
+  wire.deliverAll(now);
+  alice.tick(now);
+  bob.tick(now);
+  wire.deliverAll(now);
+  BOOST_TEST(bobStream->available() == 11u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

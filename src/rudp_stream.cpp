@@ -244,7 +244,12 @@ void RudpStream::syncReceiveWindow() {
 void RudpStream::drainPendingWrite() {
   if (!pendingWriteHandler_)
     return;
+  pushPendingWrite();
+  if (rudp())
+    rudp()->sendIfQuiet(peer(), channelId());
+}
 
+void RudpStream::pushPendingWrite() {
   const std::size_t total = pendingWriteBuf_.size();
   const uint8_t* src = pendingWriteBuf_.data();
 

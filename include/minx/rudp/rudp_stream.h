@@ -173,6 +173,7 @@ private:
   void appendInbound(const char* data, std::size_t len);
   void syncReceiveWindow();
   void drainPendingWrite();
+  void pushPendingWrite();
   void doClose(bool tearDownChannel);
   static boost::system::error_code closeReasonToError(Rudp::CloseReason r);
   void postError(ErasedHandler h, boost::system::error_code ec);

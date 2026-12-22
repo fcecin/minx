@@ -193,6 +193,7 @@ Non-copyable, non-movable.
 | `handshakeMaxRetries` | 3 | Max OPEN retransmits |
 | `rngSeed` | 0 (= /dev/urandom) | Deterministic RNG seed for tests |
 | `baseTickInterval` | 100 ms | Idle housekeeping heartbeat ceiling (0 = reactive mode, immediate ACKs) |
+| `clock` | none | The clock that the application gives to `tick()` and `onPacket()`. With it, a `RudpStream` write on a channel with nothing in flight leaves at once and does not wait for the next `tick()` |
 
 Both ends advertise their `perChannel*` config in the handshake;
 the channel's effective bucket is `min(local, peer)` per parameter.

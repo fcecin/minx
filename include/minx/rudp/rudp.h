@@ -114,6 +114,11 @@ struct RudpConfig {
   /// Setting this to 0 disables delayed ACKs (immediate ACK on every packet)
   /// and runs housekeeping on every call (used by synchronous unit tests).
   std::chrono::microseconds baseTickInterval = std::chrono::milliseconds(100);
+
+  /// The clock that the application gives to tick() and onPacket(). With it, a
+  /// RudpStream write on a channel with nothing in flight leaves at once. Without
+  /// it, each write waits for the next tick().
+  std::function<uint64_t()> clock;
 };
 
 // ---------------------------------------------------------------------------
@@ -357,6 +362,11 @@ public:
             bool reliable);
 
   void flush();
+
+  /// Send what waits in this channel, if nothing of it is in flight. If something
+  /// is, its ACK or the next tick() sends the rest, so many small writes still share
+  /// packets. Does nothing without RudpConfig::clock.
+  void sendIfQuiet(const SockAddr& peer, uint32_t channel_id);
 
   void tick(uint64_t now_us);
 
@@ -674,6 +684,8 @@ private:
   void handleChannelPacket(const SockAddr& peer, std::span<const uint8_t> body,
                            size_t wireBytes, bool inboundCharged);
 
+  void startHandshake(const SockAddr& peer, uint32_t channel_id,
+                      ChannelState& cs);
   void emitHandshake(const SockAddr& peer, uint32_t channel_id,
                      ChannelState& cs, HandshakeKind kind);
   size_t emitHandshakePacket(const SockAddr& peer, uint32_t channel_id,
