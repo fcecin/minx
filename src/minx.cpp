@@ -233,6 +233,23 @@ uint16_t Minx::openSocket(const IPAddr& ipAddr, uint16_t port, IOContext& netIO,
   return openSocket(SockAddr(ipAddr, port), netIO, taskIO);
 }
 
+// Wait until the handlers in `count` have ended. `toPoll` is the context that this
+// thread must run itself, or null. The handlers end in microseconds, so the first
+// looks come soon after each other.
+static void joinHandlers(const std::atomic<uint64_t>& count, IOContext* toPoll) {
+  using namespace std::chrono_literals;
+  for (std::chrono::microseconds pause = 50us; count > 0;
+       pause = std::min<std::chrono::microseconds>(pause * 2, 10ms)) {
+    if (toPoll) {
+      try {
+        toPoll->poll();
+      } catch (...) {
+      }
+    }
+    if (count > 0) std::this_thread::sleep_for(pause);
+  }
+}
+
 void Minx::closeSocket(bool shouldPoll) {
   LOGTRACE << "closeSocket";
   std::lock_guard lock(socketStateMutex_);
@@ -253,29 +270,13 @@ void Minx::closeSocket(bool shouldPoll) {
     --netIOHandlerCount_;
   });
   LOGTRACE << "closeSocket join netIO";
-  while (netIOHandlerCount_ > 0) {
-    if (shouldPoll && netIO_) {
-      try {
-        netIO_->poll();
-      } catch (...) {
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  joinHandlers(netIOHandlerCount_, shouldPoll ? netIO_ : nullptr);
   netIORetryTimer_.reset();
   netIOStrand_.reset();
   netIOWorkGuard_.reset();
   netIO_ = nullptr;
   LOGTRACE << "closeSocket join taskIO";
-  while (taskIOHandlerCount_ > 0) {
-    if (shouldPoll && taskIO_) {
-      try {
-        taskIO_->poll();
-      } catch (...) {
-      }
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  joinHandlers(taskIOHandlerCount_, shouldPoll ? taskIO_ : nullptr);
   taskIOWorkGuard_.reset();
   taskIO_ = nullptr;
   socketClosing_ = false;

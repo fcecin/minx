@@ -785,6 +785,24 @@ BOOST_AUTO_TEST_CASE(TestSmallRecvRingMultiThreadTaskIO) {
     t.join();
 }
 
+// closeSocket() returns when its handlers have ended, and not after a fixed pause.
+// This thread runs the handlers itself, so each close ends with its own poll.
+BOOST_AUTO_TEST_CASE(TestCloseSocketHasNoFixedPause) {
+  MinxMockListener listener;
+  minx::Minx node(&listener, minx::MinxConfig{.trustLoopback = true});
+  minx::IOContext net, task;
+  const minx::SockAddr any(boost::asio::ip::make_address("127.0.0.1"), 0);
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 50; ++i) {
+    BOOST_REQUIRE(node.openSocket(any, net, task) > 0);
+    node.closeSocket(true);
+    net.restart();
+    task.restart();
+  }
+  BOOST_TEST((std::chrono::steady_clock::now() - start <
+              std::chrono::milliseconds(250)));
+}
+
 // Regression: calling closeSocket() while no socket is open must not leave
 // socketClosing_ stuck true and silently break a subsequent openSocket().
 BOOST_AUTO_TEST_CASE(TestCloseSocketWhenClosedAllowsReopen) {
