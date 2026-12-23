@@ -16,7 +16,7 @@ BOOST_FIXTURE_TEST_SUITE(MinxClientTransportSuite, MinxMockFixture)
 BOOST_AUTO_TEST_CASE(TestUdpRemoteRedirect) {
   BOOST_TEST_MESSAGE("--- Starting UDP Remote Redirect Test ---");
 
-  TestNode serverA("ServerA", "::1", 9400);
+  TestNode serverA("ServerA", "::1", 0);
   registerNode(serverA);
   serverA.startNetwork(1);
   serverA.listener.onGetInfo = [&](const minx::SockAddr& addr,
@@ -25,7 +25,7 @@ BOOST_AUTO_TEST_CASE(TestUdpRemoteRedirect) {
                                   msg.gpassword, 1, serverA.key, {}});
   };
 
-  TestNode serverB("ServerB", "::1", 9401);
+  TestNode serverB("ServerB", "::1", 0);
   registerNode(serverB);
   serverB.startNetwork(1);
   serverB.listener.onGetInfo = [&](const minx::SockAddr& addr,
@@ -44,7 +44,9 @@ BOOST_AUTO_TEST_CASE(TestUdpRemoteRedirect) {
       gotB = true;
   };
 
-  minx::MinxClientTransport client(&clientListener, serverA.addr);
+  const auto loopback = boost::asio::ip::address_v6::loopback();
+  minx::MinxClientTransport client(
+    &clientListener, minx::SockAddr(loopback, serverA.boundPort()));
   client.setUseDataset(false);
   BOOST_TEST(client.start(0));
 
@@ -54,7 +56,8 @@ BOOST_AUTO_TEST_CASE(TestUdpRemoteRedirect) {
   BOOST_TEST(gotA.load());
 
   BOOST_TEST_MESSAGE("Client: re-point to ServerB");
-  BOOST_TEST(client.setRemoteEndpoint(serverB.addr));
+  BOOST_TEST(client.setRemoteEndpoint(
+    minx::SockAddr(loopback, serverB.boundPort())));
 
   client.sendGetInfo({0, client.generatePassword(), {}});
   waitForCondition([&]() { return gotB.load(); }, 5);
