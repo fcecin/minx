@@ -5,6 +5,8 @@
 
 #include "minx_mock.h"
 
+#include <future>
+
 using namespace minx_test;
 
 BOOST_FIXTURE_TEST_SUITE(MinxMockValidationSuite, MinxMockFixture)
@@ -836,37 +838,51 @@ BOOST_AUTO_TEST_CASE(TestCloseSocketWhenClosedAllowsReopen) {
   BOOST_TEST(serverNode.listener.stats.application == 2);
 }
 
-// Regression: MinxRunner::stop() must pass shouldPoll=false to closeSocket()
-// so listener callbacks never run on the stop() caller thread.
-BOOST_AUTO_TEST_CASE(TestMinxRunnerStopDoesNotPollOnCallerThread) {
-  const auto callerId = std::this_thread::get_id();
-  std::atomic<bool> ranOnCaller{false};
-  std::atomic<int> received{0};
+// stop() waits for the callback that runs, so the listener can go after it. More
+// packets are in the queue at that time.
+BOOST_AUTO_TEST_CASE(TestMinxRunnerStopWaitsForTheCallback) {
+  struct GatedListener : public minx::MinxListener {
+    std::atomic<int> seen{0};
+    std::atomic<int> received{0};
+    std::promise<void> entered;
+    std::promise<void> gate;
+    bool isConnected(const minx::SockAddr&) override {
+      ++seen;
+      return false;
+    }
+    void incomingApplication(const minx::SockAddr&, uint8_t,
+                             const minx::Bytes&) override {
+      if (received.fetch_add(1) == 0) {
+        entered.set_value();
+        gate.get_future().wait();
+      }
+    }
+  } listener;
 
-  MinxMockListener srvListener;
-  srvListener.onApplication = [&](const minx::SockAddr&, uint8_t,
-                                  const minx::Bytes&) {
-    if (std::this_thread::get_id() == callerId)
-      ranOnCaller = true;
-    ++received;
-  };
-
-  minx::MinxRunner runner(&srvListener, minx::MinxConfig{.trustLoopback = true},
+  minx::MinxRunner runner(&listener, minx::MinxConfig{.trustLoopback = true},
                           /*taskThreads=*/1, /*powThreads=*/1);
-  uint16_t port =
-    runner.start(boost::asio::ip::make_address("127.0.0.1"), 0);
+  const auto loopback = boost::asio::ip::make_address("127.0.0.1");
+  const uint16_t port = runner.start(loopback, 0);
   BOOST_REQUIRE(port > 0);
 
   boost::asio::io_context io;
   boost::asio::ip::udp::socket raw(
     io, boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v4(), 0));
-  minx::SockAddr dst(boost::asio::ip::make_address("127.0.0.1"), port);
+  const minx::SockAddr dst(loopback, port);
   const std::array<uint8_t, 2> pkt{0x01, 0xAB};
-  for (int i = 0; i < 64; ++i) {
+  raw.send_to(boost::asio::buffer(pkt), dst);
+  listener.entered.get_future().wait();
+  const int before = listener.seen;
+  for (int i = 0; i < 16; ++i)
     raw.send_to(boost::asio::buffer(pkt), dst);
-  }
-  runner.stop();
-  BOOST_TEST(ranOnCaller.load() == false);
+  waitForCondition([&]() { return listener.seen >= before + 16; });
+  BOOST_TEST(listener.seen >= before + 16);
+
+  auto stopping = std::async(std::launch::async, [&]() { runner.stop(); });
+  BOOST_CHECK(stopping.wait_for(std::chrono::milliseconds(50)) ==
+              std::future_status::timeout);
+  listener.gate.set_value();
+  stopping.get();
   static_assert(std::has_virtual_destructor_v<minx::MinxListener>);
 }
 
