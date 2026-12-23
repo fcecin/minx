@@ -92,6 +92,11 @@ PRIVATE
   Threads::Threads
 )
 
+# Boost.Asio calls Winsock. A program that links this library needs it after minx.
+if(WIN32)
+  target_link_libraries(minxlib PUBLIC ws2_32 mswsock)
+endif()
+
 set_target_properties(minxlib PROPERTIES OUTPUT_NAME "minx")
 
 # minx examples
